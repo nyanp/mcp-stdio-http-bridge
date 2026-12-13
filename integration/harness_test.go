@@ -165,10 +165,18 @@ func startBinary(t *testing.T, dir string, args, env []string) *process {
 	if p.stdin, err = cmd.StdinPipe(); err != nil {
 		t.Fatal(err)
 	}
-	if p.stdout, err = cmd.StdoutPipe(); err != nil {
+	// cmd.StdoutPipe would be closed by Wait when the bridge exits, losing
+	// output the test has not read yet.
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
+	t.Cleanup(func() { stdoutR.Close() })
+	p.stdout = stdoutR
+	cmd.Stdout = stdoutW
+	err = cmd.Start()
+	stdoutW.Close()
+	if err != nil {
 		t.Fatal(err)
 	}
 	go func() {
