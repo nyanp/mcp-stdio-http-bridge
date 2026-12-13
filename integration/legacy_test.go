@@ -350,3 +350,28 @@ func TestAutoKeepsStreamableHTTP(t *testing.T) {
 		}
 	})
 }
+
+// TestOAuthLegacySSE signs in when the event stream gets 401, then refreshes
+// when a message POST gets 401, so the token reaches both kinds of request.
+func TestOAuthLegacySSE(t *testing.T) {
+	e := newAuthEnvFor(t, mockmcp.NewLegacy(t), map[string]string{"transport": "sse"})
+	e.mcp.Handle("tools/call", func(ex *mockmcp.Exchange) { ex.Reply(map[string]any{"content": []any{}}) })
+	h := e.start()
+	h.initialize("2025-06-18")
+	if m := within(t, "401", e.as.Unauthorized); m != http.MethodGet {
+		t.Errorf("first 401 was for %s, want the event stream GET", m)
+	}
+	e.wantBrowsers(1)
+	received(t, e.mcp, "notifications/initialized", isMethod("notifications/initialized"))
+
+	e.as.ExpireAccessTokens()
+	h.callOK(1, "tools/call")
+	if m := within(t, "401", e.as.Unauthorized); m != http.MethodPost {
+		t.Errorf("second 401 was for %s, want a message POST", m)
+	}
+	if st := e.as.Stats(); st.Refreshes != 1 {
+		t.Errorf("refreshes = %d, want 1", st.Refreshes)
+	}
+	e.wantBrowsers(1)
+	h.stop()
+}

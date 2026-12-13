@@ -41,7 +41,11 @@ type authEnv struct {
 
 func newAuthEnv(t *testing.T, config map[string]string) *authEnv {
 	t.Helper()
-	srv := mockmcp.New(t)
+	return newAuthEnvFor(t, mockmcp.New(t), config)
+}
+
+func newAuthEnvFor(t *testing.T, srv *mockmcp.Server, config map[string]string) *authEnv {
+	t.Helper()
 	as := mockoauth.New(t, srv.URL)
 	srv.Wrap(as.Protect)
 	roots := x509.NewCertPool()
