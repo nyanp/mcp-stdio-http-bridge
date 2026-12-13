@@ -38,12 +38,25 @@ func (dpapiFiles) open(sealed []byte) ([]byte, error) {
 	return takeBlob(&out), nil
 }
 
+// mkdir creates dir and its parent, the user's directory, owned by and open
+// only to the current user. A directory that already exists must be owned
+// by the current user or the Administrators group, which an elevated
+// process makes the owner and which can take any folder anyway. It gets the
+// same protected DACL.
 func (dpapiFiles) mkdir(dir string) error {
 	userDir := filepath.Dir(dir)
 	if err := os.MkdirAll(filepath.Dir(userDir), 0o755); err != nil {
 		return err
 	}
+	me, err := currentUserSID()
+	if err != nil {
+		return err
+	}
 	sa, err := currentUserOnly("OICI")
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sa.SecurityDescriptor.DACL()
 	if err != nil {
 		return err
 	}
@@ -52,8 +65,27 @@ func (dpapiFiles) mkdir(dir string) error {
 		if err != nil {
 			return err
 		}
-		if err := windows.CreateDirectory(p, sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		err = windows.CreateDirectory(p, sa)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 			return &os.PathError{Op: "mkdir", Path: d, Err: err}
+		}
+		sd, err := windows.GetNamedSecurityInfo(d, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+		if err != nil {
+			return &os.PathError{Op: "read the owner of", Path: d, Err: err}
+		}
+		owner, _, err := sd.Owner()
+		if err != nil {
+			return &os.PathError{Op: "read the owner of", Path: d, Err: err}
+		}
+		if !owner.Equals(me) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			return fmt.Errorf("%s is owned by %s, not the current user; delete it and try again", d, owner)
+		}
+		if err := windows.SetNamedSecurityInfo(d, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+			return &os.PathError{Op: "restrict access to", Path: d, Err: err}
 		}
 	}
 	return nil
@@ -111,11 +143,19 @@ func currentUserOnly(inherit string) (*windows.SecurityAttributes, error) {
 
 // currentUser returns the current user's SID string.
 func currentUser() (string, error) {
+	sid, err := currentUserSID()
+	if err != nil {
+		return "", err
+	}
+	return sid.String(), nil
+}
+
+func currentUserSID() (*windows.SID, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return "", fmt.Errorf("current user: %w", err)
+		return nil, fmt.Errorf("current user: %w", err)
 	}
-	return user.User.Sid.String(), nil
+	return user.User.Sid, nil
 }
 
 func blob(b []byte) *windows.DataBlob {
