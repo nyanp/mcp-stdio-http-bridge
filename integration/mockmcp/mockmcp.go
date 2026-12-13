@@ -38,7 +38,8 @@ type Header struct {
 
 // TLSServer is an HTTPS server whose certificate comes from the test CA.
 type TLSServer struct {
-	URL string
+	URL    string
+	Origin string
 }
 
 // Leaf selects the certificate a test server presents.
@@ -78,7 +79,7 @@ func StartTLS(t testing.TB, h http.Handler, opts TLSOptions) *TLSServer {
 		srv.CloseClientConnections()
 		srv.Close()
 	})
-	return &TLSServer{URL: srv.URL + "/mcp"}
+	return &TLSServer{URL: srv.URL + "/mcp", Origin: srv.URL}
 }
 
 func (l Leaf) issue() tls.Certificate {
@@ -109,6 +110,7 @@ type Server struct {
 	done chan struct{}
 
 	mu        sync.Mutex
+	front     http.Handler
 	handlers  map[string]Handler
 	headers   []Header
 	expired   bool
@@ -137,8 +139,14 @@ func New(t testing.TB) *Server {
 		e.Reply(InitializeResult(p.ProtocolVersion))
 	})
 	s.Handle("ping", func(e *Exchange) { e.Reply(map[string]any{}) })
+	s.front = http.HandlerFunc(s.serveMCP)
 
-	s.TLSServer = StartTLS(t, http.HandlerFunc(s.serveHTTP), TLSOptions{})
+	s.TLSServer = StartTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		front := s.front
+		s.mu.Unlock()
+		front.ServeHTTP(w, r)
+	}), TLSOptions{})
 	t.Cleanup(func() { close(s.done) })
 	return s
 }
@@ -157,6 +165,14 @@ func InitializeResult(protocolVersion string) map[string]any {
 			"experimental": map[string]any{"example.com/feature": map[string]any{"level": 2}},
 		},
 	}
+}
+
+// Wrap puts mw in front of the MCP endpoint, for example an authorization
+// layer. Requests that mw answers itself are not recorded.
+func (s *Server) Wrap(mw func(http.Handler) http.Handler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.front = mw(http.HandlerFunc(s.serveMCP))
 }
 
 func (s *Server) Handle(method string, h Handler) {
@@ -191,7 +207,7 @@ func (s *Server) Headers() []Header {
 // on it.
 func (s *Server) Done() <-chan struct{} { return s.done }
 
-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.headers = append(s.headers, Header{
 		Method:          r.Method,

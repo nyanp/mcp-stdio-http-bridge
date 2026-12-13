@@ -164,11 +164,17 @@ func startBinary(t *testing.T, dir string, args, env []string) *process {
 }
 
 func startInProcess(t *testing.T, dir string, args []string) *process {
+	return runApp(args, app.IO{AuthDir: filepath.Join(dir, "auth")})
+}
+
+// runApp runs app.Run in the test process with std's stdio replaced by pipes.
+func runApp(args []string, std app.IO) *process {
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
 	p := &process{stdin: stdinW, stdout: stdoutR, stderr: &syncBuffer{}, exited: make(chan int, 1)}
+	std.Stdin, std.Stdout, std.Stderr = stdinR, stdoutW, p.stderr
 	go func() {
-		code := app.Run(context.Background(), args, app.IO{Stdin: stdinR, Stdout: stdoutW, Stderr: p.stderr})
+		code := app.Run(context.Background(), args, std)
 		stdoutW.Close()
 		stdinR.Close()
 		p.exited <- code

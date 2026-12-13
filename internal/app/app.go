@@ -14,12 +14,16 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/bridge"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/browser"
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/config"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/oauth"
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/proxy"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/tokenstore"
 )
 
 // version and buildDate are set at build time with -ldflags
@@ -37,11 +41,14 @@ const (
 	ExitUsage = 2
 )
 
-// IO is what the bridge reads and writes.
+// IO is what the bridge reads, writes, and opens. The zero values of
+// OpenBrowser and AuthDir select browser.Open and config.DefaultAuthDir().
 type IO struct {
-	Stdin  io.ReadCloser
-	Stdout io.WriteCloser
-	Stderr io.Writer
+	Stdin       io.ReadCloser
+	Stdout      io.WriteCloser
+	Stderr      io.Writer
+	OpenBrowser func(url string) error
+	AuthDir     string
 }
 
 // Run runs mcp-bridge with args and returns its exit code. It returns when
@@ -53,6 +60,8 @@ func Run(ctx context.Context, args []string, std IO) int {
 	configPath := fs.String("config", "", "path to the config file (default: "+config.FileName+" next to the executable, then in the home directory)")
 	logPath := fs.String("log-file", "", "path to the log file (default: "+config.DefaultLogPath()+")")
 	debugLog := fs.Bool("debug", false, "log the method and ID of every relayed message")
+	resetAuth := fs.Bool("reset-auth", false, "delete the saved sign-in for the configured server and exit")
+	authTimeout := fs.Duration("auth-timeout", 5*time.Minute, "how long to wait for the browser sign-in")
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
 	}
@@ -60,9 +69,22 @@ func Run(ctx context.Context, args []string, std IO) int {
 		fmt.Fprintf(std.Stderr, "unexpected arguments: %v\n", fs.Args())
 		return ExitUsage
 	}
+	if *authTimeout <= 0 {
+		fmt.Fprintln(std.Stderr, "--auth-timeout must be positive")
+		return ExitUsage
+	}
 	if *showVersion {
 		printVersion(std.Stdout)
 		return ExitOK
+	}
+	if std.OpenBrowser == nil {
+		std.OpenBrowser = browser.Open
+	}
+	if std.AuthDir == "" {
+		std.AuthDir = config.DefaultAuthDir()
+	}
+	if *resetAuth {
+		return resetSignIn(*configPath, std)
 	}
 
 	log, closeLog, err := openLog(*logPath, *debugLog)
@@ -72,7 +94,7 @@ func Run(ctx context.Context, args []string, std IO) int {
 	}
 	defer closeLog()
 
-	if err := serve(ctx, *configPath, std, log); err != nil {
+	if err := serve(ctx, *configPath, *authTimeout, std, log); err != nil {
 		log.Error("exiting", "err", err)
 		fmt.Fprintf(std.Stderr, "mcp-bridge: %v\n", err)
 		return ExitError
@@ -80,33 +102,78 @@ func Run(ctx context.Context, args []string, std IO) int {
 	return ExitOK
 }
 
-func serve(ctx context.Context, configPath string, std IO, log *slog.Logger) error {
-	if configPath == "" {
-		path, err := config.DefaultPath()
-		if err != nil {
-			return fmt.Errorf("load config: %w", err)
-		}
-		configPath = path
-	}
-	cfg, err := config.Load(configPath)
+func serve(ctx context.Context, configPath string, authTimeout time.Duration, std IO, log *slog.Logger) error {
+	configPath, cfg, err := loadConfig(configPath)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return err
 	}
 	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile())
 
 	route := proxy.Resolve(cfg.ServerURL(), log)
 	client := bridge.NewHTTPClient(route.URL, cfg.RootCAs())
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	session := oauth.NewSession(client, oauth.Options{
+		ServerURL:         cfg.ServerURL().String(),
+		ClientMetadataURL: cfg.ClientMetadataURL(),
+		Store:             tokenstore.New(std.AuthDir),
+		OpenBrowser:       std.OpenBrowser,
+		AuthTimeout:       authTimeout,
+		OnFatal:           stop,
+		Version:           version,
+		Log:               log,
+	})
 	local, err := (&mcp.IOTransport{Reader: std.Stdin, Writer: std.Stdout}).Connect(ctx)
 	if err != nil {
 		return err
 	}
-	remote := bridge.NewRemote(cfg.ServerURL().String(), client, log)
+	remote := bridge.NewRemote(cfg.ServerURL().String(), oauth.NewClient(client, session), log)
 	err = bridge.Relay(ctx, local, remote, log)
+	if cause := context.Cause(ctx); errors.Is(cause, oauth.ErrSecurity) {
+		return cause
+	}
 	if err == nil || errors.Is(err, context.Canceled) {
 		log.Info("stopped")
 		return nil
 	}
 	return err
+}
+
+// loadConfig loads the config at path, or at config.DefaultPath() when path
+// is empty, and returns the path it read.
+func loadConfig(path string) (string, config.Config, error) {
+	if path == "" {
+		p, err := config.DefaultPath()
+		if err != nil {
+			return "", config.Config{}, fmt.Errorf("load config: %w", err)
+		}
+		path = p
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return path, config.Config{}, fmt.Errorf("load config: %w", err)
+	}
+	return path, cfg, nil
+}
+
+func resetSignIn(configPath string, std IO) int {
+	_, cfg, err := loadConfig(configPath)
+	if err != nil {
+		fmt.Fprintf(std.Stderr, "mcp-bridge: %v\n", err)
+		return ExitError
+	}
+	server := cfg.ServerURL().Redacted()
+	existed, err := tokenstore.New(std.AuthDir).Delete(cfg.ServerURL().String())
+	switch {
+	case err != nil:
+		fmt.Fprintf(std.Stderr, "mcp-bridge: delete the saved sign-in for %s: %v\n", server, err)
+		return ExitError
+	case existed:
+		fmt.Fprintf(std.Stderr, "mcp-bridge: deleted the saved sign-in for %s\n", server)
+	default:
+		fmt.Fprintf(std.Stderr, "mcp-bridge: no saved sign-in for %s\n", server)
+	}
+	return ExitOK
 }
 
 func openLog(path string, debugLevel bool) (*slog.Logger, func(), error) {
