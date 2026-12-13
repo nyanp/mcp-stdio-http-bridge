@@ -53,7 +53,7 @@ func TestDPAPIFileIsEncryptedAndOwnerOnly(t *testing.T) {
 		dir:               "D:P(A;OICI;FA;;;" + sid + ")",
 		s.file(serverURL): "D:P(A;;FA;;;" + sid + ")",
 	} {
-		if got := dacl(t, path); got != want {
+		if got, want := dacl(t, path), canonical(t, want); got != want {
 			t.Errorf("%s DACL = %s, want %s", path, got, want)
 		}
 	}
@@ -69,6 +69,17 @@ func currentSID(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return user.User.Sid.String()
+}
+
+// canonical writes sddl the way Windows does, which names well-known SIDs
+// by alias, such as LA for the built-in Administrator.
+func canonical(t *testing.T, sddl string) string {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sd.String()
 }
 
 func dacl(t *testing.T, path string) string {
