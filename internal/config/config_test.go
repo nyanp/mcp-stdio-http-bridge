@@ -83,6 +83,53 @@ func TestLoad(t *testing.T) {
 	if _, err := Load(filepath.Join(t.TempDir(), "missing.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing file: err = %v, want ErrNotExist", err)
 	}
+
+	cfg, err = Load(writeFile(t, `{"server_url":"https://a.example/mcp","client_metadata_url":"https://a.example/clients/bridge.json"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.ClientMetadataURL(); got != "https://a.example/clients/bridge.json" {
+		t.Errorf("ClientMetadataURL = %q", got)
+	}
+	for name, body := range map[string]string{
+		"http":  `{"server_url":"https://a.example/mcp","client_metadata_url":"http://a.example/c.json"}`,
+		"empty": `{"server_url":"https://a.example/mcp","client_metadata_url":""}`,
+		"null":  `{"server_url":"https://a.example/mcp","client_metadata_url":null}`,
+	} {
+		if _, err := Load(writeFile(t, body)); err == nil {
+			t.Errorf("%s: Load succeeded, want error", name)
+		}
+	}
+}
+
+func TestParseClientMetadataURL(t *testing.T) {
+	for _, raw := range []string{
+		"https://example.com/mcp-bridge/client.json",
+		"https://example.com:8443/c",
+		"https://example.com/c?v=2",
+	} {
+		if _, err := ParseClientMetadataURL(raw); err != nil {
+			t.Errorf("ParseClientMetadataURL(%q) = %v, want ok", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		"",
+		"http://example.com/client.json",
+		"https://example.com",
+		"https://example.com/",
+		"https://user@example.com/client.json",
+		"https://example.com/client.json#x",
+		"https://example.com/client.json#",
+		"https://example.com/a/../client.json",
+		"https://example.com/./client.json",
+		"https://example.com/a/%2e%2e/client.json",
+		"https:///client.json",
+		"https://example.com:0/client.json",
+	} {
+		if _, err := ParseClientMetadataURL(raw); !errors.Is(err, ErrInvalidClientMetadataURL) {
+			t.Errorf("ParseClientMetadataURL(%q) = %v, want ErrInvalidClientMetadataURL", raw, err)
+		}
+	}
 }
 
 func TestLoadCAFile(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -57,6 +58,11 @@ func DefaultLogPath() string {
 	return filepath.Join(localAppData(), appDir, "logs", "mcp-bridge.log")
 }
 
+// DefaultAuthDir returns the per-user directory for saved sign-ins.
+func DefaultAuthDir() string {
+	return filepath.Join(localAppData(), appDir, "auth")
+}
+
 func localAppData() string {
 	if d := os.Getenv("LOCALAPPDATA"); d != "" {
 		return d
@@ -68,9 +74,10 @@ func localAppData() string {
 }
 
 type Config struct {
-	serverURL *url.URL
-	caFile    string
-	rootCAs   *x509.CertPool
+	serverURL         *url.URL
+	caFile            string
+	rootCAs           *x509.CertPool
+	clientMetadataURL string
 }
 
 // ServerURL returns the validated server URL.
@@ -83,6 +90,10 @@ func (c Config) CAFile() string { return c.caFile }
 // RootCAs returns the operating system's trust store plus the certificates in
 // ca_file, or nil when the config has no ca_file.
 func (c Config) RootCAs() *x509.CertPool { return c.rootCAs }
+
+// ClientMetadataURL returns the validated client ID metadata document URL,
+// or "" when the config has none.
+func (c Config) ClientMetadataURL() string { return c.clientMetadataURL }
 
 // Load reads and validates the JSON configuration at path. Keys must match
 // exactly, because encoding/json would otherwise accept "SERVER_URL" for
@@ -101,6 +112,7 @@ func Load(path string) (Config, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return Config{}, fmt.Errorf("%s: trailing data after JSON object", path)
 	}
+	var cfg Config
 	var serverURL string
 	var caFile *string
 	for key, raw := range fields {
@@ -116,6 +128,16 @@ func Load(path string) (Config, error) {
 			if caFile == nil || *caFile == "" {
 				return Config{}, fmt.Errorf("%s: ca_file must be a file path", path)
 			}
+		case "client_metadata_url":
+			var s string
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return Config{}, fmt.Errorf("%s: client_metadata_url: %w", path, err)
+			}
+			u, err := ParseClientMetadataURL(s)
+			if err != nil {
+				return Config{}, fmt.Errorf("%s: client_metadata_url: %w", path, err)
+			}
+			cfg.clientMetadataURL = u.String()
 		default:
 			return Config{}, fmt.Errorf("%s: unknown key %q", path, key)
 		}
@@ -124,7 +146,7 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("%s: server_url: %w", path, err)
 	}
-	cfg := Config{serverURL: u}
+	cfg.serverURL = u
 	if caFile != nil {
 		cfg.caFile = *caFile
 		if !filepath.IsAbs(cfg.caFile) {
@@ -194,6 +216,37 @@ func ParseServerURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: query is not allowed", ErrInvalidServerURL)
 	case u.Fragment != "" || u.RawFragment != "" || bytes.ContainsRune([]byte(raw), '#'):
 		return nil, fmt.Errorf("%w: fragment is not allowed", ErrInvalidServerURL)
+	}
+	return u, nil
+}
+
+// ErrInvalidClientMetadataURL is wrapped by every ParseClientMetadataURL
+// failure.
+var ErrInvalidClientMetadataURL = errors.New("invalid client metadata URL")
+
+// ParseClientMetadataURL accepts a URL that can serve as an OAuth client ID
+// metadata document: https, a host, a path other than "/", no user info, no
+// fragment, and no "." or ".." path segments. A query is allowed.
+func ParseClientMetadataURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidClientMetadataURL, err)
+	}
+	switch {
+	case u.Scheme != "https":
+		return nil, fmt.Errorf("%w: scheme must be https", ErrInvalidClientMetadataURL)
+	case u.Opaque != "" || u.Hostname() == "":
+		return nil, fmt.Errorf("%w: missing host", ErrInvalidClientMetadataURL)
+	case strings.HasSuffix(u.Host, ":") || !validPort(u.Port()):
+		return nil, fmt.Errorf("%w: port must be 1-65535", ErrInvalidClientMetadataURL)
+	case u.User != nil:
+		return nil, fmt.Errorf("%w: user info is not allowed", ErrInvalidClientMetadataURL)
+	case u.Fragment != "" || strings.Contains(raw, "#"):
+		return nil, fmt.Errorf("%w: fragment is not allowed", ErrInvalidClientMetadataURL)
+	case u.Path == "" || u.Path == "/":
+		return nil, fmt.Errorf("%w: path is required", ErrInvalidClientMetadataURL)
+	case slices.ContainsFunc(strings.Split(u.Path, "/"), func(s string) bool { return s == "." || s == ".." }):
+		return nil, fmt.Errorf("%w: dot path segments are not allowed", ErrInvalidClientMetadataURL)
 	}
 	return u, nil
 }
