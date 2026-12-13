@@ -254,6 +254,29 @@ func TestFind(t *testing.T) {
 	})
 }
 
+func TestDataDir(t *testing.T) {
+	exeDir := t.TempDir()
+	want := filepath.Join(exeDir, "mcp-bridge-data", currentUserID(t))
+	if dir, err := DataDir(exeDir); dir != want || err != nil {
+		t.Fatalf("DataDir = %q, %v; want %q", dir, err, want)
+	}
+	checkPrivate(t, want)
+
+	loosen(t, want)
+	if dir, err := DataDir(exeDir); dir != want || err != nil {
+		t.Fatalf("second DataDir = %q, %v; want %q", dir, err, want)
+	}
+	checkPrivate(t, want)
+}
+
+func TestDataDirUnwritable(t *testing.T) {
+	exeDir := t.TempDir()
+	denyWrite(t, exeDir)
+	if dir, err := DataDir(exeDir); err == nil {
+		t.Errorf("DataDir = %q, want an error", dir)
+	}
+}
+
 func writeFile(t *testing.T, body string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "config.json")

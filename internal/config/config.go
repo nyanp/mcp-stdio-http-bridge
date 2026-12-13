@@ -21,19 +21,25 @@ import (
 // FileName is the name of the config file.
 const FileName = "mcp-bridge-config.json"
 
-var appDir = filepath.Join("ExampleCo", "McpBridge")
+// ExeDir returns the directory of the running executable, with symlinks
+// resolved.
+func ExeDir() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return "", err
+	}
+	return filepath.Dir(exe), nil
+}
 
 // DefaultPath returns the config file to read when no path is given: FileName
 // in the executable's directory if it exists, and otherwise FileName in the
 // user's home directory. A file that exists but cannot be read still wins, so
 // Load reports it instead of the bridge reading another file.
 func DefaultPath() (string, error) {
-	var exeDir string
-	if exe, err := os.Executable(); err == nil {
-		if exe, err = filepath.EvalSymlinks(exe); err == nil {
-			exeDir = filepath.Dir(exe)
-		}
-	}
+	exeDir, _ := ExeDir()
 	home, _ := os.UserHomeDir()
 	return find(exeDir, home)
 }
@@ -53,19 +59,30 @@ func find(exeDir, home string) (string, error) {
 	return "", fmt.Errorf("no config file: searched %s", strings.Join(searched, " and "))
 }
 
-// DefaultLogPath returns the per-user log file path.
-func DefaultLogPath() string {
-	return filepath.Join(localAppData(), appDir, "logs", "mcp-bridge.log")
+// DataDir returns <exe dir>/mcp-bridge-data/<user id>/, creating it with
+// access restricted to the current user. The user id is the current user's
+// SID on Windows and the numeric uid elsewhere. Every call restricts the
+// directory again, even when it already exists.
+func DataDir(exeDir string) (string, error) {
+	id, err := userID()
+	if err != nil {
+		return "", fmt.Errorf("cannot create data directory in %s: current user: %w", exeDir, err)
+	}
+	dir := filepath.Join(exeDir, "mcp-bridge-data", id)
+	if err := makeUserDir(dir); err != nil {
+		return "", fmt.Errorf("cannot create data directory %s: %w", dir, err)
+	}
+	return dir, nil
 }
 
-func localAppData() string {
-	if d := os.Getenv("LOCALAPPDATA"); d != "" {
-		return d
+func makeUserDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
 	}
-	if d, err := os.UserConfigDir(); err == nil {
-		return d
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
 	}
-	return "."
+	return restrictToUser(dir)
 }
 
 type Config struct {

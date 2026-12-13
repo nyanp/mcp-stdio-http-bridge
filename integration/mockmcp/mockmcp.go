@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -69,6 +70,7 @@ type TLSOptions struct {
 // stops the server when the test ends.
 func StartTLS(t testing.TB, h http.Handler, opts TLSOptions) *TLSServer {
 	srv := httptest.NewUnstartedServer(h)
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{opts.Leaf.issue()}}
 	if opts.MaxVersion != 0 {
 		srv.TLS.MaxVersion = opts.MaxVersion

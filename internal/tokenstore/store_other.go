@@ -5,10 +5,7 @@ package tokenstore
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 )
-
-func currentUser() (string, error) { return strconv.Itoa(os.Getuid()), nil }
 
 type insecurePlaintextFiles struct{}
 

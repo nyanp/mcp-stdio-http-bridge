@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/config"
 )
 
 // ErrUnreadable reports a saved record that exists but cannot be decrypted,
@@ -17,20 +19,18 @@ var ErrUnreadable = errors.New("saved sign-in cannot be decrypted")
 
 // DefaultDir returns the directory for saved sign-ins,
 // <exe dir>/mcp-bridge-data/<user>/auth, where <user> is the current user's
-// SID on Windows and uid elsewhere. It creates nothing.
+// SID on Windows and uid elsewhere. config.DataDir creates and restricts the
+// user directory.
 func DefaultDir() (string, error) {
-	exe, err := os.Executable()
-	if err == nil {
-		exe, err = filepath.EvalSymlinks(exe)
-	}
-	if err != nil {
-		return "", fmt.Errorf("find the executable: %w", err)
-	}
-	user, err := currentUser()
+	exeDir, err := config.ExeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(filepath.Dir(exe), "mcp-bridge-data", user, "auth"), nil
+	dir, err := config.DataDir(exeDir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "auth"), nil
 }
 
 // Store keeps records in one directory. The file name is the hex SHA-256 of
