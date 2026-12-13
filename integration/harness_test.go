@@ -1,0 +1,426 @@
+package integration
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"go.uber.org/goleak"
+
+	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/app"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/bridge"
+)
+
+const hangTimeout = 10 * time.Second
+
+var bridgeBin string
+
+func TestMain(m *testing.M) {
+	code := func() int {
+		if runtime.GOOS != "windows" {
+			dir, err := os.MkdirTemp("", "mcp-bridge-test")
+			if err != nil {
+				panic(err)
+			}
+			defer os.RemoveAll(dir)
+			bridgeBin = filepath.Join(dir, "mcp-bridge")
+			build := exec.Command("go", "build", "-o", bridgeBin, "../cmd/mcp-bridge")
+			build.Stderr = os.Stderr
+			if err := build.Run(); err != nil {
+				panic(err)
+			}
+		}
+		return m.Run()
+	}()
+	if code == 0 {
+		if err := goleak.Find(); err != nil {
+			fmt.Fprintf(os.Stderr, "goroutines leaked: %v\n", err)
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+type mode struct {
+	name  string
+	start func(t *testing.T, dir string, args []string, srv *mockmcp.TLSServer) *process
+}
+
+// Windows has no SSL_CERT_FILE, so the binary cannot trust the test CA there,
+// and only the in-process mode runs.
+var modes = []mode{
+	{"binary", startBinary},
+	{"inprocess", startInProcess},
+}
+
+func forEachMode(t *testing.T, f func(t *testing.T, m mode)) {
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			if m.name == "binary" && bridgeBin == "" {
+				t.Skip("the binary cannot trust the test CA on Windows")
+			}
+			f(t, m)
+		})
+	}
+}
+
+type process struct {
+	stdin  io.WriteCloser
+	stdout io.Reader
+	stderr *syncBuffer
+	exited chan int
+}
+
+func startBinary(t *testing.T, dir string, args []string, srv *mockmcp.TLSServer) *process {
+	caFile := filepath.Join(dir, "ca.pem")
+	if srv != nil {
+		if err := os.WriteFile(caFile, srv.CAPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command(bridgeBin, args...)
+	cmd.Env = append(os.Environ(),
+		"SSL_CERT_FILE="+caFile,
+		"HOME="+dir, "XDG_CONFIG_HOME="+dir, "LOCALAPPDATA="+dir, "ProgramData="+dir,
+		"HTTPS_PROXY=", "https_proxy=", "NO_PROXY=", "no_proxy=")
+	p := &process{stderr: &syncBuffer{}, exited: make(chan int, 1)}
+	cmd.Stderr = p.stderr
+	var err error
+	if p.stdin, err = cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	if p.stdout, err = cmd.StdoutPipe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		err := cmd.Wait()
+		var exitErr *exec.ExitError
+		switch {
+		case err == nil:
+			p.exited <- 0
+		case errors.As(err, &exitErr):
+			p.exited <- exitErr.ExitCode()
+		default:
+			p.exited <- -1
+		}
+	}()
+	t.Cleanup(func() { cmd.Process.Kill() })
+	return p
+}
+
+func startInProcess(t *testing.T, dir string, args []string, srv *mockmcp.TLSServer) *process {
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	p := &process{stdin: stdinW, stdout: stdoutR, stderr: &syncBuffer{}, exited: make(chan int, 1)}
+	std := app.IO{Stdin: stdinR, Stdout: stdoutW, Stderr: p.stderr}
+	if srv != nil {
+		std.HTTPClient = bridge.NewHTTPClient(srv.RootCAs)
+	}
+	go func() {
+		code := app.Run(context.Background(), args, std)
+		stdoutW.Close()
+		stdinR.Close()
+		p.exited <- code
+	}()
+	return p
+}
+
+type host struct {
+	t       *testing.T
+	p       *process
+	logFile string
+	msgs    chan jsonrpc.Message
+	backlog []jsonrpc.Message
+
+	readDone  chan struct{}
+	stdoutErr error
+	exitCode  *int
+}
+
+func startBridge(t *testing.T, m mode, srv *mockmcp.TLSServer) *host {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfg, fmt.Appendf(nil, `{"server_url":%q}`, srv.URL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return startWithArgs(t, m, dir, srv, "--config", cfg)
+}
+
+func startWithArgs(t *testing.T, m mode, dir string, srv *mockmcp.TLSServer, args ...string) *host {
+	t.Helper()
+	logFile := filepath.Join(dir, "logs", "bridge.log")
+	args = append([]string{"--log-file", logFile, "--debug"}, args...)
+	h := &host{
+		t:        t,
+		p:        m.start(t, dir, args, srv),
+		logFile:  logFile,
+		msgs:     make(chan jsonrpc.Message, 4096),
+		readDone: make(chan struct{}),
+	}
+	go h.readStdout()
+	t.Cleanup(func() {
+		h.p.stdin.Close()
+		h.wait()
+		<-h.readDone
+		if h.stdoutErr != nil {
+			t.Errorf("stdout guard: %v", h.stdoutErr)
+		}
+		if t.Failed() {
+			logs, _ := os.ReadFile(h.logFile)
+			t.Logf("bridge stderr:\n%s\nbridge log:\n%s", h.p.stderr.String(), logs)
+		}
+	})
+	return h
+}
+
+func (h *host) readStdout() {
+	defer close(h.readDone)
+	r := bufio.NewReaderSize(h.p.stdout, 1<<20)
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 && line[len(line)-1] != '\n' {
+			h.stdoutErr = fmt.Errorf("unterminated stdout data %q", line)
+			return
+		}
+		if len(line) > 0 {
+			msg, decodeErr := jsonrpc.DecodeMessage(bytes.TrimSpace(line))
+			if decodeErr != nil {
+				h.stdoutErr = fmt.Errorf("non-JSON-RPC stdout line %q: %v", line, decodeErr)
+				io.Copy(io.Discard, r)
+				return
+			}
+			h.msgs <- msg
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (h *host) send(raw string) {
+	h.t.Helper()
+	if _, err := io.WriteString(h.p.stdin, raw+"\n"); err != nil {
+		h.t.Fatalf("write stdin: %v", err)
+	}
+}
+
+func (h *host) sendMsg(msg jsonrpc.Message) {
+	h.t.Helper()
+	data, err := jsonrpc.EncodeMessage(msg)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.send(string(data))
+}
+
+func (h *host) next(what string, match func(jsonrpc.Message) bool) jsonrpc.Message {
+	h.t.Helper()
+	for i, m := range h.backlog {
+		if match(m) {
+			h.backlog = slices.Delete(h.backlog, i, i+1)
+			return m
+		}
+	}
+	timeout := time.After(hangTimeout)
+	for {
+		select {
+		case m := <-h.msgs:
+			if match(m) {
+				return m
+			}
+			h.backlog = append(h.backlog, m)
+		case <-timeout:
+			h.t.Fatalf("no %s on stdout; other messages: %s", what, describeAll(h.backlog))
+			return nil
+		}
+	}
+}
+
+func (h *host) response(id any) *jsonrpc.Response {
+	h.t.Helper()
+	want := mustID(id)
+	return h.next(fmt.Sprintf("response %v", id), func(m jsonrpc.Message) bool {
+		r, ok := m.(*jsonrpc.Response)
+		return ok && r.ID == want
+	}).(*jsonrpc.Response)
+}
+
+func (h *host) request(method string) *jsonrpc.Request {
+	h.t.Helper()
+	return h.next(method, func(m jsonrpc.Message) bool {
+		r, ok := m.(*jsonrpc.Request)
+		return ok && r.Method == method
+	}).(*jsonrpc.Request)
+}
+
+func (h *host) call(id any, method string, params any) *jsonrpc.Response {
+	h.t.Helper()
+	h.sendMsg(&jsonrpc.Request{ID: mustID(id), Method: method, Params: mustJSON(params)})
+	return h.response(id)
+}
+
+func (h *host) initialize(version string) *jsonrpc.Response {
+	h.t.Helper()
+	res := h.call(0, "initialize", map[string]any{
+		"protocolVersion": version,
+		"clientInfo":      map[string]any{"name": "claude-ai", "version": "0.1.0"},
+		"capabilities":    map[string]any{"elicitation": map[string]any{}, "roots": map[string]any{"listChanged": true}},
+	})
+	if res.Error != nil {
+		h.t.Fatalf("initialize: %v", res.Error)
+	}
+	h.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	return res
+}
+
+func (h *host) wait() int {
+	h.t.Helper()
+	if h.exitCode != nil {
+		return *h.exitCode
+	}
+	select {
+	case code := <-h.p.exited:
+		h.exitCode = &code
+		return code
+	case <-time.After(hangTimeout):
+		h.t.Fatalf("bridge still running after %v", hangTimeout)
+		return -1
+	}
+}
+
+func received(t *testing.T, srv *mockmcp.Server, what string, match func(jsonrpc.Message) bool) jsonrpc.Message {
+	t.Helper()
+	timeout := time.After(hangTimeout)
+	for {
+		select {
+		case m := <-srv.Received:
+			if match(m) {
+				return m
+			}
+		case <-timeout:
+			t.Fatalf("remote never received %s", what)
+			return nil
+		}
+	}
+}
+
+func isMethod(method string) func(jsonrpc.Message) bool {
+	return func(m jsonrpc.Message) bool {
+		r, ok := m.(*jsonrpc.Request)
+		return ok && r.Method == method
+	}
+}
+
+func isResponse(id any) func(jsonrpc.Message) bool {
+	want := mustID(id)
+	return func(m jsonrpc.Message) bool {
+		r, ok := m.(*jsonrpc.Response)
+		return ok && r.ID == want
+	}
+}
+
+func mustID(v any) jsonrpc.ID {
+	if n, ok := v.(int); ok {
+		v = float64(n)
+	}
+	id, err := jsonrpc.MakeID(v)
+	if err != nil {
+		panic(err)
+	}
+	return id
+}
+
+func mustJSON(v any) json.RawMessage {
+	if v == nil {
+		return nil
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func describeAll(msgs []jsonrpc.Message) string {
+	var out []string
+	for _, m := range msgs {
+		data, _ := jsonrpc.EncodeMessage(m)
+		out = append(out, string(data))
+	}
+	return fmt.Sprint(out)
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// awaitReceived is received for mock handlers, which run outside the test
+// goroutine and so cannot call t.Fatal. It returns nil when the test ends.
+func awaitReceived(srv *mockmcp.Server, match func(jsonrpc.Message) bool) jsonrpc.Message {
+	for {
+		select {
+		case m := <-srv.Received:
+			if match(m) {
+				return m
+			}
+		case <-srv.Done():
+			return nil
+		}
+	}
+}
+
+func within[T any](t *testing.T, what string, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(hangTimeout):
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+func readAll(r io.Reader) (string, error) {
+	data, err := io.ReadAll(r)
+	return string(data), err
+}
+
+func wireError(res *jsonrpc.Response) *jsonrpc.Error {
+	var e *jsonrpc.Error
+	if errors.As(res.Error, &e) {
+		return e
+	}
+	return nil
+}

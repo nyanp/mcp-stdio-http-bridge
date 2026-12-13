@@ -1,0 +1,153 @@
+// Package app runs mcp-bridge: it parses flags, loads the config, opens the
+// log, and relays MCP messages between stdio and the remote server.
+package app
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/bridge"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/config"
+)
+
+// version and buildDate are set at build time with -ldflags
+// "-X github.com/nyanp/mcp-stdio-http-bridge/internal/app.version=...".
+var (
+	version   = "dev"
+	buildDate = "unknown"
+)
+
+var TestedProtocolVersions = []string{"2025-06-18", "2025-11-25"}
+
+const (
+	ExitOK    = 0
+	ExitError = 1
+	ExitUsage = 2
+)
+
+// IO is what the bridge reads and writes. HTTPClient is nil in production,
+// which selects bridge.NewHTTPClient(nil).
+type IO struct {
+	Stdin      io.ReadCloser
+	Stdout     io.WriteCloser
+	Stderr     io.Writer
+	HTTPClient *http.Client
+}
+
+// Run runs mcp-bridge with args and returns its exit code. It returns when
+// stdin reaches EOF, ctx ends, or the remote connection fails.
+func Run(ctx context.Context, args []string, std IO) int {
+	fs := flag.NewFlagSet("mcp-bridge", flag.ContinueOnError)
+	fs.SetOutput(std.Stderr)
+	showVersion := fs.Bool("version", false, "print version information and exit")
+	configPath := fs.String("config", "", "path to config.json (default: per-user, then machine-wide location)")
+	logPath := fs.String("log-file", "", "path to the log file (default: "+config.DefaultLogPath()+")")
+	debugLog := fs.Bool("debug", false, "log the method and ID of every relayed message")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(std.Stderr, "unexpected arguments: %v\n", fs.Args())
+		return ExitUsage
+	}
+	if *showVersion {
+		printVersion(std.Stdout)
+		return ExitOK
+	}
+
+	log, closeLog, err := openLog(*logPath, *debugLog)
+	if err != nil {
+		fmt.Fprintf(std.Stderr, "mcp-bridge: open log: %v\n", err)
+		return ExitError
+	}
+	defer closeLog()
+
+	if err := serve(ctx, *configPath, std, log); err != nil {
+		log.Error("exiting", "err", err)
+		fmt.Fprintf(std.Stderr, "mcp-bridge: %v\n", err)
+		return ExitError
+	}
+	return ExitOK
+}
+
+func serve(ctx context.Context, configPath string, std IO, log *slog.Logger) error {
+	if configPath == "" {
+		configPath = config.DefaultPath()
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted())
+
+	client := std.HTTPClient
+	if client == nil {
+		client = bridge.NewHTTPClient(nil)
+	}
+	local, err := (&mcp.IOTransport{Reader: std.Stdin, Writer: std.Stdout}).Connect(ctx)
+	if err != nil {
+		return err
+	}
+	remote := bridge.NewRemote(cfg.ServerURL().String(), client, log)
+	err = bridge.Relay(ctx, local, remote, log)
+	if err == nil || errors.Is(err, context.Canceled) {
+		log.Info("stopped")
+		return nil
+	}
+	return err
+}
+
+func openLog(path string, debugLevel bool) (*slog.Logger, func(), error) {
+	if path == "" {
+		path = config.DefaultLogPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, nil, err
+	}
+	level := slog.LevelInfo
+	if debugLevel {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewTextHandler(f, &slog.HandlerOptions{Level: level})).With("pid", os.Getpid())
+	return log, func() { f.Close() }, nil
+}
+
+func printVersion(w io.Writer) {
+	commit, commitTime := "unknown", "unknown"
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				commit = s.Value
+			case "vcs.time":
+				commitTime = s.Value
+			case "vcs.modified":
+				if s.Value == "true" {
+					commit += "-dirty"
+				}
+			}
+		}
+	}
+	fmt.Fprintf(w, "mcp-bridge %s\n", version)
+	fmt.Fprintf(w, "commit: %s\n", commit)
+	fmt.Fprintf(w, "commit time: %s\n", commitTime)
+	fmt.Fprintf(w, "built: %s\n", buildDate)
+	fmt.Fprintf(w, "go: %s %s/%s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(w, "mcp protocol versions (tested): %s\n", strings.Join(TestedProtocolVersions, ", "))
+}
