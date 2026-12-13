@@ -68,13 +68,12 @@ type Remote struct {
 	failErr   error
 	closeOnce sync.Once
 
-	// initStatus, when set, gets the HTTP status of each initialize POST, or
-	// 0 when the POST got no response. If it returns false, the Remote drops
-	// the response and tells the MCP client nothing.
-	initStatus func(status int) bool
+	initStatus func(status int) (keep bool)
 }
 
 var _ mcp.Connection = (*Remote)(nil)
+
+const noResponse = 0
 
 // NewHTTPClient returns the client the bridge uses for the remote server. It
 // connects through proxyURL, or directly when proxyURL is nil. It trusts
@@ -232,8 +231,6 @@ func (r *Remote) Close() error {
 	return nil
 }
 
-// waitGrace waits for unaccepted, and cancels the posts it waits for after
-// closeGrace.
 func waitGrace(unaccepted *sync.WaitGroup, cancel context.CancelFunc, log *slog.Logger) {
 	done := make(chan struct{})
 	go func() {
@@ -317,7 +314,7 @@ func (r *Remote) doPost(msg jsonrpc.Message, call *jsonrpc.Request, accepted fun
 	resp, err := r.client.Do(req)
 	if err != nil {
 		if isInit && r.initStatus != nil {
-			r.initStatus(0)
+			r.initStatus(noResponse)
 		}
 		return err
 	}
@@ -489,10 +486,8 @@ func readBody(resp *http.Response, onMsg func(jsonrpc.Message) error) error {
 	}
 }
 
-// readSSE calls onEvent with the type and data of each event in body that has
-// data. The type defaults to "message". It follows the WHATWG event stream
-// format: lines end in CRLF, LF, or CR, and a leading byte order mark is
-// ignored.
+// readSSE follows the WHATWG event stream format: lines end in CRLF, LF, or
+// CR, and a leading byte order mark is ignored.
 func readSSE(body io.Reader, onEvent func(event string, data []byte) error) error {
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64<<10), len("data: \n")+MaxMessageBytes)
@@ -540,9 +535,9 @@ func readSSE(body io.Reader, onEvent func(event string, data []byte) error) erro
 	return io.ErrUnexpectedEOF
 }
 
-// sseLineSplitter splits an event stream into lines. A CR ends a line at
-// once, even at the end of the data read so far, because a server can pause
-// after it, and an LF right after a CR is skipped.
+// sseLineSplitter ends a line at a CR without waiting for the next byte,
+// because a server that ends lines with CR can pause after one. An LF right
+// after a CR is skipped.
 func sseLineSplitter() bufio.SplitFunc {
 	afterCR := false
 	return func(data []byte, atEOF bool) (int, []byte, error) {

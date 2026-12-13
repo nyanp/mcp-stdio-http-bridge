@@ -229,8 +229,8 @@ func (s *Server) SetGETStatus(status int) {
 	s.getStatus = status
 }
 
-// SetEndpoint makes a legacy server send data in its endpoint event. An
-// empty data sends no endpoint event.
+// SetEndpoint makes a legacy server send data in its endpoint event. Empty
+// data sends no endpoint event.
 func (s *Server) SetEndpoint(data string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -485,9 +485,8 @@ func openStream(w http.ResponseWriter, r *http.Request) *Stream {
 	return &Stream{ctx: r.Context(), drop: make(chan struct{}), w: w}
 }
 
-// serve holds a GET stream open until the client leaves, the test ends, or
-// Drop is called, and then stops writes so none races with the end of the
-// handler.
+// serve marks the stream finished before the handler returns, because
+// net/http forbids writes to a ResponseWriter after that.
 func (st *Stream) serve(done <-chan struct{}) {
 	select {
 	case <-st.ctx.Done():

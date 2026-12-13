@@ -15,9 +15,6 @@ import (
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/app"
 )
 
-// sdkHandlers are the SDK's server transports. The bridge runs with the
-// default transport, auto, so the SSE handler also covers the fallback: it
-// answers 405 to a POST without a session.
 var sdkHandlers = map[string]func(*mcp.Server) http.Handler{
 	"streamable": func(s *mcp.Server) http.Handler {
 		return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)

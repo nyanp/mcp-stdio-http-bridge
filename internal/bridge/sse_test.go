@@ -73,9 +73,6 @@ func TestReadSSEAcceptsMessageAtTheCap(t *testing.T) {
 	}
 }
 
-// TestLegacySSEFailureAnswersEveryPendingRequest writes after the failure has
-// started. The write must not end the relay before Read has returned an error
-// response for every pending request.
 func TestLegacySSEFailureAnswersEveryPendingRequest(t *testing.T) {
 	const n = 100
 	srv := mockmcp.NewLegacy(t)

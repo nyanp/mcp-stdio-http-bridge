@@ -16,9 +16,8 @@ import (
 // Auto is an mcp.Connection that picks the transport as the MCP backwards
 // compatibility rules describe. It posts the MCP client's initialize request
 // as Streamable HTTP. If the server answers with a 4xx status other than 401
-// or 403, which are about authorization, it opens a legacy SSE stream at the
-// same URL and sends initialize there instead. Any other answer keeps
-// Streamable HTTP.
+// or 403, it opens a legacy SSE stream at the same URL and sends initialize
+// there instead. Any other answer keeps Streamable HTTP.
 type Auto struct {
 	url    *url.URL
 	client *http.Client
@@ -86,8 +85,7 @@ func (a *Auto) Write(ctx context.Context, msg jsonrpc.Message) error {
 	return a.remote.Write(ctx, msg)
 }
 
-// initStatus runs when the Streamable HTTP initialize POST gets its status.
-func (a *Auto) initStatus(status int) bool {
+func (a *Auto) initStatus(status int) (keep bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.conn != nil {

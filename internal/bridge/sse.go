@@ -23,7 +23,7 @@ import (
 const defaultEndpointTimeout = 30 * time.Second
 
 // ErrUntrustedEndpoint reports an SSE endpoint event that names a URL the
-// bridge will not post to: one that is not https, or not on the origin of the
+// bridge will not post to: one with user info or off the origin of the
 // configured URL.
 var ErrUntrustedEndpoint = errors.New("untrusted SSE endpoint")
 
@@ -113,8 +113,7 @@ func (s *LegacySSE) Read(ctx context.Context) (jsonrpc.Message, error) {
 // Write posts msg to the endpoint in the background and returns at once.
 // Messages wait for the endpoint, and each POST starts after the one before
 // it returns, so the server sees messages in the order the client sent them.
-// After a failure Write drops msg, so that Read can return every error
-// response before it reports the failure.
+// After a failure Write drops msg and returns nil.
 func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 	call, _ := msg.(*jsonrpc.Request)
 	if call != nil && !call.IsCall() {
@@ -151,6 +150,8 @@ func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 			defer s.unaccepted.Done()
 		}
 		defer close(posted)
+		// A server can answer on the stream before the earlier POST returns,
+		// so the wait for that POST outlasts Close until the grace period ends.
 		if !s.await(s.endpointReady, s.closing) || prev != nil && !s.await(prev, s.ctx.Done()) {
 			return
 		}
@@ -160,7 +161,7 @@ func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 		}
 		s.log.Warn("remote request failed", "msg", describe(msg), "err", err)
 		if call != nil {
-			s.answer(call.ID, nil, err)
+			s.answer(errorResponse(call.ID, err))
 		}
 		if errors.Is(err, ErrSessionExpired) {
 			s.fail(err)
@@ -169,10 +170,6 @@ func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 	return nil
 }
 
-// await waits for ch and reports whether it closed before stop or a
-// failure. A message waiting for the POST before it does not stop when Close
-// starts, because the server can answer a request on the event stream before
-// its POST returns, and the MCP client may already have sent its last message.
 func (s *LegacySSE) await(ch, stop <-chan struct{}) bool {
 	if isClosed(ch) {
 		return true
@@ -186,8 +183,8 @@ func (s *LegacySSE) await(ch, stop <-chan struct{}) bool {
 	return false
 }
 
-// Close delivers pending notifications and responses, closes the event
-// stream, and waits for every goroutine.
+// Close posts pending notifications and responses for up to closeGrace,
+// closes the event stream, and waits for every goroutine.
 func (s *LegacySSE) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
@@ -205,8 +202,6 @@ func (s *LegacySSE) Close() error {
 // SessionID is empty: this transport has no session header.
 func (s *LegacySSE) SessionID() string { return "" }
 
-// fail answers every pending request with an error and makes Read return
-// err. There is no way to resume a session of this transport.
 func (s *LegacySSE) fail(err error) {
 	s.failOnce.Do(func() {
 		s.log.Error("remote connection failed", "err", err)
@@ -229,20 +224,14 @@ func (s *LegacySSE) deliver(msg jsonrpc.Message) {
 	}
 }
 
-// answer delivers res, or an error built from err, for the pending request
-// id. It drops the answer when id is not pending, so the MCP client gets
-// exactly one response per request.
-func (s *LegacySSE) answer(id jsonrpc.ID, res *jsonrpc.Response, err error) {
+func (s *LegacySSE) answer(res *jsonrpc.Response) {
 	s.mu.Lock()
-	ok := s.pending[id]
-	delete(s.pending, id)
+	ok := s.pending[res.ID]
+	delete(s.pending, res.ID)
 	s.mu.Unlock()
 	if !ok {
-		s.log.Warn("dropped a response for no pending request", "id", id.Raw())
+		s.log.Warn("dropped a response for no pending request", "id", res.ID.Raw())
 		return
-	}
-	if res == nil {
-		res = errorResponse(id, err)
 	}
 	s.deliver(res)
 }
@@ -309,9 +298,6 @@ func (s *LegacySSE) stream(ctx context.Context, timer *time.Timer) error {
 	})
 }
 
-// resolveEndpoint resolves the data of an endpoint event against the event
-// stream URL. The server is trusted only to choose a path and query on its
-// own origin.
 func (s *LegacySSE) resolveEndpoint(data string) (*url.URL, error) {
 	ref, err := url.Parse(data)
 	if err != nil {
@@ -336,8 +322,8 @@ func origin(u *url.URL) string {
 	return u.Scheme + "://" + net.JoinHostPort(asciiLower(u.Hostname()), port)
 }
 
-// asciiLower lowercases only ASCII letters. Unicode case mapping would let
-// "İ.example" match "i.example", which resolves to a different host.
+// asciiLower exists because strings.ToLower maps "İ.example" to
+// "i.example", a different host.
 func asciiLower(s string) string {
 	return strings.Map(func(r rune) rune {
 		if 'A' <= r && r <= 'Z' {
@@ -359,10 +345,10 @@ func (s *LegacySSE) receive(data []byte) {
 		return
 	}
 	if res.Result == nil && res.Error == nil {
-		s.answer(res.ID, nil, errors.New("remote response has neither result nor error"))
+		s.answer(errorResponse(res.ID, errors.New("remote response has neither result nor error")))
 		return
 	}
-	s.answer(res.ID, res, nil)
+	s.answer(res)
 }
 
 func (s *LegacySSE) post(msg jsonrpc.Message) error {

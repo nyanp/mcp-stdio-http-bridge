@@ -45,8 +45,6 @@ func TestLegacyInitializeNegotiatesOlderVersion(t *testing.T) {
 	}
 }
 
-// TestSDKClientAcceptsLegacyVersion runs the SDK client as the MCP host. It
-// asks for its newest version and must accept 2024-11-05 from the server.
 func TestSDKClientAcceptsLegacyVersion(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		srv := mockmcp.NewLegacy(t)

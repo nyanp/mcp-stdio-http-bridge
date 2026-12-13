@@ -73,7 +73,7 @@ type Transport string
 
 const (
 	// TransportAuto tries Streamable HTTP and falls back to legacy SSE when
-	// the server refuses initialize with 404 or 405.
+	// the server answers initialize with a 4xx other than 401 or 403.
 	TransportAuto           Transport = "auto"
 	TransportStreamableHTTP Transport = "streamable-http"
 	// TransportSSE is the HTTP+SSE transport of MCP 2024-11-05.
@@ -178,8 +178,8 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// decodeObject decodes one JSON object. It rejects a repeated key, which a
-// map would collapse to its last value, and trailing data.
+// decodeObject walks tokens because encoding/json silently keeps the last of
+// repeated keys.
 func decodeObject(data []byte) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
