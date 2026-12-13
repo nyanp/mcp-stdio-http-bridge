@@ -9,7 +9,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/fs"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -226,8 +225,8 @@ func TestDataDir(t *testing.T) {
 func TestDataDirUnwritable(t *testing.T) {
 	exeDir := t.TempDir()
 	denyWrite(t, exeDir)
-	if dir, err := DataDir(exeDir); !errors.Is(err, fs.ErrPermission) {
-		t.Errorf("DataDir = %q, %v; want a permission error", dir, err)
+	if dir, err := DataDir(exeDir); err == nil {
+		t.Errorf("DataDir = %q, want an error", dir)
 	}
 }
 

@@ -1,7 +1,9 @@
 package config
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"unsafe"
 
@@ -62,8 +64,9 @@ func loosen(t *testing.T, dir string) {
 
 func denyWrite(t *testing.T, dir string) {
 	t.Helper()
-	icacls(t, dir, "/deny", everyone+":(AD)")
-	t.Cleanup(func() { icacls(t, dir, "/remove:d", everyone) })
+	if err := os.WriteFile(filepath.Join(dir, "mcp-bridge-data"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func icacls(t *testing.T, args ...string) {

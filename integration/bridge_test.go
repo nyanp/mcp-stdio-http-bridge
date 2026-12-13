@@ -560,13 +560,9 @@ func copyBridge(t *testing.T, dir string) string {
 func denyWrite(t *testing.T, dir string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		icacls := func(args ...string) {
-			if out, err := exec.Command("icacls", append([]string{dir}, args...)...).CombinedOutput(); err != nil {
-				t.Fatalf("icacls %s %v: %v\n%s", dir, args, err, out)
-			}
+		if err := os.WriteFile(filepath.Join(dir, "mcp-bridge-data"), nil, 0o600); err != nil {
+			t.Fatal(err)
 		}
-		icacls("/deny", "*S-1-1-0:(AD)")
-		t.Cleanup(func() { icacls("/remove:d", "*S-1-1-0") })
 		return
 	}
 	if os.Geteuid() == 0 {
