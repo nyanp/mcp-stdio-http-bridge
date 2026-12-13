@@ -322,6 +322,7 @@ func TestExpiredSessionFailsAndExits(t *testing.T) {
 				h.initialize("2025-06-18")
 				if via == "POST" {
 					received(t, srv, "notifications/initialized", isMethod("notifications/initialized"))
+					within(t, "standalone GET stream", srv.Streams)
 					srv.Expire()
 					res := h.call(1, "tools/list", nil)
 					if res.Error == nil || !strings.Contains(res.Error.Error(), "session expired") {
