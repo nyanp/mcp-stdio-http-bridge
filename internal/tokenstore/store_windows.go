@@ -14,8 +14,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// dpapiFiles encrypts records with DPAPI for the current user and creates
-// the directory and files with a protected DACL that grants only that user.
 type dpapiFiles struct{}
 
 var platformFiles dpapiFiles
@@ -38,11 +36,6 @@ func (dpapiFiles) open(sealed []byte) ([]byte, error) {
 	return takeBlob(&out), nil
 }
 
-// mkdir creates dir and its parent, the user's directory, owned by and open
-// only to the current user. A directory that already exists must be owned
-// by the current user or the Administrators group, which an elevated
-// process makes the owner and which can take any folder anyway. It gets the
-// same protected DACL.
 func (dpapiFiles) mkdir(dir string) error {
 	userDir := filepath.Dir(dir)
 	if err := os.MkdirAll(filepath.Dir(userDir), 0o755); err != nil {
@@ -80,6 +73,8 @@ func (dpapiFiles) mkdir(dir string) error {
 		if err != nil {
 			return &os.PathError{Op: "read the owner of", Path: d, Err: err}
 		}
+		// An elevated process makes the Administrators group the owner of what
+		// it creates, and Administrators can take ownership of any folder anyway.
 		if !owner.Equals(me) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
 			return fmt.Errorf("%s is owned by %s, not the current user; delete it and try again", d, owner)
 		}
@@ -124,8 +119,6 @@ func (dpapiFiles) write(path string, data []byte) error {
 	return err
 }
 
-// currentUserOnly returns attributes whose protected DACL grants full access
-// to the current user and nobody else. inherit is the ACE inheritance flags.
 func currentUserOnly(inherit string) (*windows.SecurityAttributes, error) {
 	sid, err := currentUser()
 	if err != nil {
@@ -141,7 +134,6 @@ func currentUserOnly(inherit string) (*windows.SecurityAttributes, error) {
 	}, nil
 }
 
-// currentUser returns the current user's SID string.
 func currentUser() (string, error) {
 	sid, err := currentUserSID()
 	if err != nil {

@@ -11,7 +11,6 @@ import (
 	"time"
 )
 
-// tokenError is an OAuth error response from the token endpoint.
 type tokenError struct {
 	code, description string
 }
@@ -23,14 +22,10 @@ func (e *tokenError) Error() string {
 	return fmt.Sprintf("token endpoint: %s: %q", e.code, e.description)
 }
 
-// clientRejected reports an error that invalidates the client itself, so the
-// next sign-in must register again.
 func (e *tokenError) clientRejected() bool {
 	return e.code == "invalid_client" || e.code == "unauthorized_client"
 }
 
-// requestToken posts form to the token endpoint with c's client
-// authentication. Errors never include the response body.
 func requestToken(ctx context.Context, hc *http.Client, endpoint string, c *clientInfo, form url.Values) (*token, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()

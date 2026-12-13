@@ -136,8 +136,6 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	return err
 }
 
-// loadConfig loads the config at path, or at config.DefaultPath() when path
-// is empty, and returns the path it read.
 func loadConfig(path string) (string, config.Config, error) {
 	if path == "" {
 		p, err := config.DefaultPath()

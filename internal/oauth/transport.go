@@ -44,7 +44,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	resp.Body.Close()
-	if err := t.s.recover(ctx, gen, d); err != nil {
+	if err := t.s.advance(ctx, gen, d); err != nil {
 		return nil, fmt.Errorf("HTTP %s: %w", resp.Status, err)
 	}
 	replay := req.Clone(ctx)
@@ -56,7 +56,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	access, gen = t.s.current()
 	resp, err = t.base.RoundTrip(withBearer(replay, access))
 	if err == nil && resp.StatusCode == http.StatusUnauthorized {
-		t.s.rejected(gen)
+		t.s.latchIfSignInRejected(gen)
 	}
 	return resp, err
 }

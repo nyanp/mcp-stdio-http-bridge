@@ -27,10 +27,6 @@ func TestDefaultDirIsPerUserNextToTheExecutable(t *testing.T) {
 	}
 }
 
-// Save creates the shared mcp-bridge-data directory with inherited
-// permissions, and the user's directory, the auth directory, and the record
-// with a protected DACL that grants only the current user. Directories that
-// already exist get the same DACL.
 func TestDPAPIFileIsEncryptedAndOwnerOnly(t *testing.T) {
 	sid := currentSID(t)
 	for _, existing := range []bool{false, true} {
@@ -70,8 +66,6 @@ func TestDPAPIFileIsEncryptedAndOwnerOnly(t *testing.T) {
 	}
 }
 
-// Save refuses a user directory that another account owns, because that
-// account could change its permissions back at any time.
 func TestSaveRefusesDirectoryOwnedByAnotherAccount(t *testing.T) {
 	userDir := filepath.Join(t.TempDir(), "mcp-bridge-data", currentSID(t))
 	if err := os.MkdirAll(userDir, 0o755); err != nil {

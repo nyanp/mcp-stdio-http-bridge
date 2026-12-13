@@ -412,7 +412,6 @@ func (s *Server) serveToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "the grant is invalid"})
 }
 
-// authenticate checks the client with the method it registered.
 func (s *Server) authenticate(r *http.Request) (string, bool) {
 	if id, secret, ok := r.BasicAuth(); ok {
 		id, _ = url.QueryUnescape(id)

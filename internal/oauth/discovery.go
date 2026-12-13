@@ -23,9 +23,7 @@ const (
 )
 
 type discovery struct {
-	resource string
-	// prmScopes is nil when the protected resource metadata has no
-	// scopes_supported, and empty when it lists none.
+	resource  string
 	prmScopes []string
 	meta      *oauthex.AuthServerMeta
 }
@@ -82,8 +80,6 @@ func fetchPRM(ctx context.Context, hc *http.Client, server *url.URL, advertised 
 	return nil, nil
 }
 
-// fetchASMeta tries the RFC 8414 and OpenID Connect locations for issuer.
-// Unlike mcp-remote, it never guesses endpoints when none has metadata.
 func fetchASMeta(ctx context.Context, hc *http.Client, issuer string) (*oauthex.AuthServerMeta, error) {
 	u, err := url.Parse(issuer)
 	if err != nil {
@@ -111,9 +107,9 @@ func fetchASMeta(ctx context.Context, hc *http.Client, issuer string) (*oauthex.
 	return nil, fmt.Errorf("no authorization server metadata for %s", issuer)
 }
 
-// getJSON fetches rawURL into v. It reports false for a 4xx status, which
-// means the document does not exist there. hc refuses redirects.
 func getJSON(ctx context.Context, hc *http.Client, rawURL string, v any) (bool, error) {
+	noRedirect := *hc
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("redirects are not allowed") }
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -121,7 +117,7 @@ func getJSON(ctx context.Context, hc *http.Client, rawURL string, v any) (bool, 
 		return false, err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := hc.Do(req)
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		return false, err
 	}
@@ -141,8 +137,6 @@ func getJSON(ctx context.Context, hc *http.Client, rawURL string, v any) (bool, 
 	return true, nil
 }
 
-// readJSON decodes r into v. r must hold exactly one JSON value, optionally
-// surrounded by whitespace, in at most maxResponseBytes.
 func readJSON(r io.Reader, v any) error {
 	data, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
 	if err != nil {
@@ -203,8 +197,6 @@ func checkASMeta(meta *oauthex.AuthServerMeta, issuer string) error {
 	return nil
 }
 
-// requireHTTPS checks a URL from metadata or a challenge. Its error names
-// the field but not the URL, whose query may hold anything.
 func requireHTTPS(name, raw string) error {
 	if _, err := config.ParseHTTPSURL(raw); err != nil {
 		return fmt.Errorf("%s: %w", name, err)

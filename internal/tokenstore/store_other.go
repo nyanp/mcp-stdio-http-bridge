@@ -10,9 +10,6 @@ import (
 
 func currentUser() (string, error) { return strconv.Itoa(os.Getuid()), nil }
 
-// insecurePlaintextFiles keeps records unencrypted in mode 0600 files. It
-// exists so tests and development builds run outside Windows. The Windows
-// build, the only one that ships, never compiles it.
 type insecurePlaintextFiles struct{}
 
 var platformFiles insecurePlaintextFiles
@@ -21,7 +18,6 @@ func (insecurePlaintextFiles) seal(data []byte) ([]byte, error) { return data, n
 
 func (insecurePlaintextFiles) open(data []byte) ([]byte, error) { return data, nil }
 
-// mkdir makes dir and its parent mode 0700, even if they already existed.
 func (insecurePlaintextFiles) mkdir(dir string) error {
 	if err := os.MkdirAll(filepath.Dir(filepath.Dir(dir)), 0o755); err != nil {
 		return err

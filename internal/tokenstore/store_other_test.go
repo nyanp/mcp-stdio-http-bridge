@@ -23,8 +23,6 @@ func TestDefaultDirIsPerUserNextToTheExecutable(t *testing.T) {
 	}
 }
 
-// Save makes the user's directory and auth owner-only, including when they
-// already exist with looser permissions.
 func TestPlaintextFilesAreOwnerOnly(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		userDir := filepath.Join(t.TempDir(), "mcp-bridge-data", strconv.Itoa(os.Getuid()))

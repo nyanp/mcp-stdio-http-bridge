@@ -26,9 +26,6 @@ import (
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/tokenstore"
 )
 
-// authEnv is an MCP server behind a mock authorization server, a simulated
-// browser, and a config and auth directory shared by every bridge run.
-// OAuth tests run in process only, because the browser is injected.
 type authEnv struct {
 	t       *testing.T
 	mcp     *mockmcp.Server
@@ -74,8 +71,6 @@ func (e *authEnv) start(args ...string) *host {
 	return startWithArgs(e.t, m, e.dir, append([]string{"--config", e.cfg}, args...)...)
 }
 
-// ready initializes h and waits until the server has the standalone stream
-// and notifications/initialized, so no request is still in flight.
 func (e *authEnv) ready(h *host) {
 	e.t.Helper()
 	h.initialize("2025-06-18")
@@ -147,8 +142,6 @@ func initParams() map[string]any {
 	}
 }
 
-// browser stands in for the user's browser: it loads the authorization URL,
-// trusting the test CA, and follows the redirect to the loopback callback.
 type browser struct {
 	client *http.Client
 	done   chan struct{}
@@ -205,7 +198,6 @@ func (b *browser) open(rawURL string) error {
 	return nil
 }
 
-// holdNext makes later sign-ins wait in the browser until release is called.
 func (b *browser) holdNext() (release func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -543,10 +535,6 @@ func TestOAuthShutdownOpensNoBrowser(t *testing.T) {
 	e.wantBrowsers(1)
 }
 
-// A record that cannot be decrypted, such as one copied from another user or
-// machine, or that decrypts to something other than a record, counts as no
-// record. Outside Windows the store does not encrypt, so both cases test a
-// corrupt record there.
 func TestOAuthBadSavedSignInSignsInAgain(t *testing.T) {
 	const content = "copied-record-content"
 	for name, save := range map[string]func(e *authEnv) error{
@@ -577,8 +565,6 @@ func TestOAuthBadSavedSignInSignsInAgain(t *testing.T) {
 	}
 }
 
-// When the executable's directory is read-only, sign-in still works for this
-// run, and the log names the directory the bridge could not create.
 func TestOAuthUnwritableAuthDir(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("needs a directory the test user cannot write to")

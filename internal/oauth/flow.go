@@ -25,9 +25,6 @@ import (
 
 const callbackPath = "/oauth/callback"
 
-// signIn runs the browser flow. It asks again for granted, the scope of the
-// token being replaced, so that a sign-in never loses an earlier step-up.
-// opened reports whether it got as far as opening the browser.
 func (s *Session) signIn(ctx context.Context, d demand, granted []string) (opened bool, err error) {
 	disc, err := discover(ctx, s.http, s.opts.ServerURL, d.challenge.resourceMetadata)
 	if err != nil {
@@ -122,9 +119,6 @@ func (s *Session) signIn(ctx context.Context, d demand, granted []string) (opene
 	return true, nil
 }
 
-// reusable reports whether the saved client fits this sign-in: the client ID
-// metadata document when configured and supported, or a registration that
-// lists the current redirect URI.
 func (s *Session) reusable(c *clientInfo, meta *oauthex.AuthServerMeta, redirectURI string) bool {
 	if c == nil {
 		return false
@@ -265,8 +259,6 @@ type callbackResult struct {
 	err  error
 }
 
-// listen binds the callback port on 127.0.0.1 only, trying the next seven
-// ports when it is taken.
 func listen(serverURL string) (*callback, error) {
 	first := callbackPort(serverURL)
 	var err error
