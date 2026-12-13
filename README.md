@@ -16,16 +16,18 @@ scripts/ci.sh test-race    # needs a C compiler, for example CC="zig cc"
 scripts/ci.sh dist         # reproducible build, binary govulncheck, CycloneDX SBOM, SHA256SUMS
 ```
 
-Add the binary to `claude_desktop_config.json`:
+Put `mcp-bridge.exe` in a folder you can write to, and add it to `claude_desktop_config.json`:
 
 ```json
-{"mcpServers": {"my-product": {"command": "C:\\Program Files\\ExampleCo\\McpBridge\\mcp-bridge.exe"}}}
+{"mcpServers": {"my-product": {"command": "C:\\Users\\you\\mcp-bridge\\mcp-bridge.exe"}}}
 ```
+
+Logs and other data go to `mcp-bridge-data\<user SID>\` in the executable's folder, and only that user can open them. The bridge exits with an error if it cannot create that folder.
 
 Flags:
 
 - `--config PATH` reads this config file.
-- `--log-file PATH` writes logs here. The default is `%LocalAppData%\ExampleCo\McpBridge\logs\mcp-bridge.log`. `ExampleCo` is a placeholder for the company name.
+- `--log-file PATH` writes logs here. The default is `mcp-bridge-data\<user SID>\logs\mcp-bridge.log` in the executable's folder.
 - `--debug` logs the method and ID of each message. It never logs parameters or results.
 - `--version` prints the version, commit, build time, Go version, and tested MCP protocol versions.
 

@@ -20,8 +20,6 @@ import (
 // FileName is the name of the config file.
 const FileName = "mcp-bridge-config.json"
 
-var appDir = filepath.Join("ExampleCo", "McpBridge")
-
 // ExeDir returns the directory of the running executable, with symlinks
 // resolved.
 func ExeDir() (string, error) {
@@ -84,21 +82,6 @@ func makeUserDir(dir string) error {
 		return err
 	}
 	return restrictToUser(dir)
-}
-
-// DefaultLogPath returns the per-user log file path.
-func DefaultLogPath() string {
-	return filepath.Join(localAppData(), appDir, "logs", "mcp-bridge.log")
-}
-
-func localAppData() string {
-	if d := os.Getenv("LOCALAPPDATA"); d != "" {
-		return d
-	}
-	if d, err := os.UserConfigDir(); err == nil {
-		return d
-	}
-	return "."
 }
 
 type Config struct {

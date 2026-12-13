@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -433,14 +434,7 @@ func TestInvalidConfigExitsWithoutStdout(t *testing.T) {
 func TestConfigLookup(t *testing.T) {
 	requireBinary(t)
 	exeDir, home := t.TempDir(), t.TempDir()
-	exe := filepath.Join(exeDir, filepath.Base(bridgeBin))
-	bin, err := os.ReadFile(bridgeBin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(exe, bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	exe := copyBridge(t, exeDir)
 	writeConfig := func(path, serverURL string) string {
 		if err := os.WriteFile(path, mustJSON(map[string]string{"server_url": serverURL}), 0o600); err != nil {
 			t.Fatal(err)
@@ -487,6 +481,101 @@ func TestConfigLookup(t *testing.T) {
 		!strings.Contains(stderr, filepath.Join(binDir, config.FileName)) || !strings.Contains(stderr, filepath.Join(emptyHome, config.FileName)) {
 		t.Errorf("no config: err %v, stderr %q; want exit 1 naming both searched paths", err, stderr)
 	}
+}
+
+func TestDataDirectory(t *testing.T) {
+	requireBinary(t)
+	bridgeIn := func(t *testing.T, exeDir string) func(args ...string) (stdout, stderr string, err error) {
+		t.Helper()
+		exe := copyBridge(t, exeDir)
+		if err := os.WriteFile(filepath.Join(exeDir, config.FileName), mustJSON(map[string]string{"server_url": "https://127.0.0.1:1/mcp"}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return func(args ...string) (string, string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), hangTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, args...)
+			cmd.Env = append(os.Environ(), "HTTPS_PROXY=", "https_proxy=")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			return stdout.String(), stderr.String(), err
+		}
+	}
+	readLog := func(t *testing.T, path string) {
+		t.Helper()
+		if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "msg=starting") {
+			t.Errorf("log %s = %q (%v), want the starting line", path, data, err)
+		}
+	}
+
+	t.Run("default log file", func(t *testing.T) {
+		exeDir := t.TempDir()
+		run := bridgeIn(t, exeDir)
+		if stdout, stderr, err := run(); err != nil || stdout != "" {
+			t.Fatalf("err %v, stdout %q, stderr %q; want a clean exit with no stdout", err, stdout, stderr)
+		}
+		dir, err := config.DataDir(exeDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs, _ := filepath.Glob(filepath.Join(exeDir, "mcp-bridge-data", "*", "logs", "mcp-bridge.log"))
+		if want := filepath.Join(dir, "logs", "mcp-bridge.log"); len(logs) != 1 || logs[0] != want {
+			t.Fatalf("log files %q, want only %q", logs, want)
+		}
+		readLog(t, logs[0])
+	})
+
+	t.Run("unwritable executable directory", func(t *testing.T) {
+		exeDir := t.TempDir()
+		run := bridgeIn(t, exeDir)
+		denyWrite(t, exeDir)
+		stdout, stderr, err := run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || stdout != "" || !strings.Contains(stderr, "cannot create data directory") {
+			t.Errorf("err %v, stdout %q, stderr %q; want exit 1, no stdout, and the data directory error", err, stdout, stderr)
+		}
+
+		logFile := filepath.Join(t.TempDir(), "bridge.log")
+		if stdout, stderr, err := run("--log-file", logFile); err != nil || stdout != "" {
+			t.Errorf("with --log-file: err %v, stdout %q, stderr %q; want a clean exit with no stdout", err, stdout, stderr)
+		}
+		readLog(t, logFile)
+	})
+}
+
+func copyBridge(t *testing.T, dir string) string {
+	t.Helper()
+	bin, err := os.ReadFile(bridgeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, filepath.Base(bridgeBin))
+	if err := os.WriteFile(exe, bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return exe
+}
+
+func denyWrite(t *testing.T, dir string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		icacls := func(args ...string) {
+			if out, err := exec.Command("icacls", append([]string{dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("icacls %s %v: %v\n%s", dir, args, err, out)
+			}
+		}
+		icacls("/deny", "*S-1-1-0:(AD)")
+		t.Cleanup(func() { icacls("/remove:d", "*S-1-1-0") })
+		return
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
 }
 
 func TestVersionFlag(t *testing.T) {

@@ -132,7 +132,7 @@ func startBinary(t *testing.T, dir string, args, env []string) *process {
 	cmd := exec.Command(bridgeBin, args...)
 	cmd.Env = append(os.Environ(),
 		"SSL_CERT_FILE="+caFile,
-		"HOME="+dir, "USERPROFILE="+dir, "XDG_CONFIG_HOME="+dir, "LOCALAPPDATA="+dir,
+		"HOME="+dir, "USERPROFILE="+dir,
 		"HTTPS_PROXY=", "https_proxy=", "NO_PROXY=", "no_proxy=")
 	cmd.Env = append(cmd.Env, env...)
 	p := &process{stderr: &syncBuffer{}, exited: make(chan int, 1)}
