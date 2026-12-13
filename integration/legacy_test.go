@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -92,6 +93,56 @@ func TestLegacyStreamDropFailsPendingAndExits(t *testing.T) {
 		res := h.response(1)
 		if e := wireError(res); e == nil || e.Code != jsonrpc.CodeInternalError || !strings.Contains(e.Message, "SSE stream ended") {
 			t.Errorf("response = %s %v, want -32603 for the dropped stream", res.Result, res.Error)
+		}
+		if code := h.wait(); code != 1 {
+			t.Errorf("exit code = %d, want 1", code)
+		}
+	})
+}
+
+func TestLegacyPostsInOrder(t *testing.T) {
+	forEachMode(t, func(t *testing.T, m mode) {
+		srv := mockmcp.NewLegacy(t)
+		h := legacySSE.start(t, m, srv)
+		h.initialize("2025-06-18")
+		received(t, srv, "notifications/initialized", isMethod("notifications/initialized"))
+		for i := range 20 {
+			h.send(fmt.Sprintf(`{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"t","progress":%d}}`, i))
+		}
+		for i := range 20 {
+			got := within(t, "notification", srv.Received).(*jsonrpc.Request)
+			if want := fmt.Sprintf(`"progress":%d}`, i); !strings.Contains(string(got.Params), want) {
+				t.Fatalf("notification %d has params %s", i, got.Params)
+			}
+		}
+	})
+}
+
+func TestLegacyStreamDropAnswersEveryPendingRequest(t *testing.T) {
+	forEachMode(t, func(t *testing.T, m mode) {
+		const n = 100
+		srv := mockmcp.NewLegacy(t)
+		started := make(chan struct{}, n)
+		srv.Handle("tools/call", func(e *mockmcp.Exchange) {
+			e.Stream()
+			started <- struct{}{}
+			e.Wait(nil)
+		})
+		h := legacySSE.start(t, m, srv)
+		h.initialize("2025-06-18")
+		stream := within(t, "event stream", srv.Streams)
+		for i := 1; i <= n; i++ {
+			h.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"slow"}}`, i))
+		}
+		for range n {
+			within(t, "tool start", started)
+		}
+		stream.Drop()
+		h.send(`{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`)
+		for i := 1; i <= n; i++ {
+			if e := wireError(h.response(i)); e == nil || e.Code != jsonrpc.CodeInternalError {
+				t.Fatalf("response %d is not -32603", i)
+			}
 		}
 		if code := h.wait(); code != 1 {
 			t.Errorf("exit code = %d, want 1", code)
@@ -250,16 +301,16 @@ func TestAutoTransport(t *testing.T) {
 				srv.SetPOSTStatus(c.postFails)
 				h := startBridge(t, m, srv.URL, c.config)
 				h.send(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`)
-				h.send(`{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`)
+				for _, n := range []string{"a", "b", "c"} {
+					h.send(`{"jsonrpc":"2.0","method":"notifications/` + n + `"}`)
+				}
 				res := h.response(0)
 				if !c.legacy {
 					if e := wireError(res); e == nil || !strings.Contains(e.Message, http.StatusText(c.postFails)) {
 						t.Errorf("initialize = %s %v, want the HTTP %d error", res.Result, res.Error, c.postFails)
 					}
-					for _, hd := range srv.Headers() {
-						if hd.Method != http.MethodPost {
-							t.Errorf("request after a refused initialize: %v", hd)
-						}
+					if len(srv.Streams) > 0 {
+						t.Errorf("the bridge opened an SSE stream after HTTP %d", c.postFails)
 					}
 					return
 				}
@@ -269,7 +320,11 @@ func TestAutoTransport(t *testing.T) {
 				if first := within(t, "first POST", srv.Received); !isMethod("initialize")(first) {
 					t.Errorf("first message on the legacy endpoint = %s", describeAll([]jsonrpc.Message{first}))
 				}
-				received(t, srv, "the held notification", isMethod("notifications/roots/list_changed"))
+				for _, n := range []string{"a", "b", "c"} {
+					if got := within(t, "held notification", srv.Received); !isMethod("notifications/" + n)(got) {
+						t.Errorf("held notifications out of order: got %s, want notifications/%s", describeAll([]jsonrpc.Message{got}), n)
+					}
+				}
 				if res := h.call(1, "ping", nil); res.Error != nil {
 					t.Errorf("ping: %v", res.Error)
 				}

@@ -495,7 +495,7 @@ func readBody(resp *http.Response, onMsg func(jsonrpc.Message) error) error {
 // ignored.
 func readSSE(body io.Reader, onEvent func(event string, data []byte) error) error {
 	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 0, 64<<10), MaxMessageBytes)
+	sc.Buffer(make([]byte, 0, 64<<10), len("data: \n")+MaxMessageBytes)
 	sc.Split(sseLineSplitter())
 	var event string
 	var data bytes.Buffer

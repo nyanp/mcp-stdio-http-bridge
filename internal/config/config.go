@@ -115,13 +115,9 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	var fields map[string]json.RawMessage
-	if err := dec.Decode(&fields); err != nil {
+	fields, err := decodeObject(data)
+	if err != nil {
 		return Config{}, fmt.Errorf("%s: %w", path, err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return Config{}, fmt.Errorf("%s: trailing data after JSON object", path)
 	}
 	var cfg Config
 	var serverURL string
@@ -180,6 +176,38 @@ func Load(path string) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// decodeObject decodes one JSON object. It rejects a repeated key, which a
+// map would collapse to its last value, and trailing data.
+func decodeObject(data []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	fields := map[string]json.RawMessage{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key := tok.(string)
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, err
+		}
+		if _, dup := fields[key]; dup {
+			return nil, fmt.Errorf("duplicate key %q", key)
+		}
+		fields[key] = raw
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing data after JSON object")
+	}
+	return fields, nil
 }
 
 var pemBegin = []byte("-----BEGIN ")

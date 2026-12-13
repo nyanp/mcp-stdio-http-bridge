@@ -47,12 +47,12 @@ type LegacySSE struct {
 	goroutines sync.WaitGroup
 	unaccepted sync.WaitGroup
 
-	mu           sync.Mutex
-	started      bool
-	initAccepted chan struct{}
-	pending      map[jsonrpc.ID]bool
-	closed       bool
-	failErr      error
+	mu       sync.Mutex
+	started  bool
+	lastPost chan struct{}
+	pending  map[jsonrpc.ID]bool
+	closed   bool
+	failErr  error
 
 	failOnce  sync.Once
 	failed    chan struct{}
@@ -62,9 +62,9 @@ type LegacySSE struct {
 var _ mcp.Connection = (*LegacySSE)(nil)
 
 // NewLegacySSE returns a connection that opens the event stream at u on the
-// first Write. The connection keeps the
-// cookies the server sets, so a load balancer that pins the session by
-// cookie sends the POSTs to the node that holds the stream.
+// first Write. The connection keeps the cookies the server sets, so a load
+// balancer that pins the session by cookie sends the POSTs to the node that
+// holds the stream.
 func NewLegacySSE(u *url.URL, client *http.Client, log *slog.Logger) *LegacySSE {
 	return newLegacySSE(u, client, log, defaultEndpointTimeout)
 }
@@ -111,8 +111,10 @@ func (s *LegacySSE) Read(ctx context.Context) (jsonrpc.Message, error) {
 }
 
 // Write posts msg to the endpoint in the background and returns at once.
-// Messages wait for the endpoint, and messages after an initialize request
-// wait until the server has accepted it.
+// Messages wait for the endpoint, and each POST starts after the one before
+// it returns, so the server sees messages in the order the client sent them.
+// After a failure Write drops msg, so that Read can return every error
+// response before it reports the failure.
 func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 	call, _ := msg.(*jsonrpc.Request)
 	if call != nil && !call.IsCall() {
@@ -122,7 +124,7 @@ func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 	switch {
 	case s.failErr != nil:
 		s.mu.Unlock()
-		return s.failErr
+		return nil
 	case s.closed:
 		s.mu.Unlock()
 		return net.ErrClosed
@@ -132,13 +134,9 @@ func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 		s.goroutines.Add(1)
 		go s.run()
 	}
-	waitFor := s.initAccepted
-	var initDone chan struct{}
-	if call != nil && call.Method == "initialize" {
-		initDone = make(chan struct{})
-		s.initAccepted = initDone
-		waitFor = nil
-	}
+	prev := s.lastPost
+	posted := make(chan struct{})
+	s.lastPost = posted
 	if call != nil {
 		s.pending[call.ID] = true
 	} else {
@@ -152,10 +150,8 @@ func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 		if call == nil {
 			defer s.unaccepted.Done()
 		}
-		if initDone != nil {
-			defer close(initDone)
-		}
-		if !s.await(s.endpointReady, s.closing) || waitFor != nil && !s.await(waitFor, s.ctx.Done()) {
+		defer close(posted)
+		if !s.await(s.endpointReady, s.closing) || prev != nil && !s.await(prev, s.ctx.Done()) {
 			return
 		}
 		err := s.post(msg)
@@ -174,10 +170,9 @@ func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 }
 
 // await waits for ch and reports whether it closed before stop or a
-// failure. A message waiting for the initialize POST does not stop when
-// Close starts, because the server can answer initialize on the event stream
-// before that POST returns, and the MCP client may already have sent its last
-// message.
+// failure. A message waiting for the POST before it does not stop when Close
+// starts, because the server can answer a request on the event stream before
+// its POST returns, and the MCP client may already have sent its last message.
 func (s *LegacySSE) await(ch, stop <-chan struct{}) bool {
 	if isClosed(ch) {
 		return true
@@ -338,7 +333,18 @@ func origin(u *url.URL) string {
 	if port == "" {
 		port = "443"
 	}
-	return u.Scheme + "://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+	return u.Scheme + "://" + net.JoinHostPort(asciiLower(u.Hostname()), port)
+}
+
+// asciiLower lowercases only ASCII letters. Unicode case mapping would let
+// "İ.example" match "i.example", which resolves to a different host.
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
 }
 
 func (s *LegacySSE) receive(data []byte) {
