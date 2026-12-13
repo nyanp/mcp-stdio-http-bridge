@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -205,6 +206,29 @@ func TestFind(t *testing.T) {
 			t.Errorf("find error = %v, want both searched paths", err)
 		}
 	})
+}
+
+func TestDataDir(t *testing.T) {
+	exeDir := t.TempDir()
+	want := filepath.Join(exeDir, "mcp-bridge-data", currentUserID(t))
+	if dir, err := DataDir(exeDir); dir != want || err != nil {
+		t.Fatalf("DataDir = %q, %v; want %q", dir, err, want)
+	}
+	checkPrivate(t, want)
+
+	loosen(t, want)
+	if dir, err := DataDir(exeDir); dir != want || err != nil {
+		t.Fatalf("second DataDir = %q, %v; want %q", dir, err, want)
+	}
+	checkPrivate(t, want)
+}
+
+func TestDataDirUnwritable(t *testing.T) {
+	exeDir := t.TempDir()
+	denyWrite(t, exeDir)
+	if dir, err := DataDir(exeDir); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("DataDir = %q, %v; want a permission error", dir, err)
+	}
 }
 
 func writeFile(t *testing.T, body string) string {
