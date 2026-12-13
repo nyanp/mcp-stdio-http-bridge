@@ -42,7 +42,7 @@ const (
 )
 
 // IO is what the bridge reads, writes, and opens. The zero values of
-// OpenBrowser and AuthDir select browser.Open and config.DefaultAuthDir().
+// OpenBrowser and AuthDir select browser.Open and tokenstore.DefaultDir().
 type IO struct {
 	Stdin       io.ReadCloser
 	Stdout      io.WriteCloser
@@ -80,9 +80,6 @@ func Run(ctx context.Context, args []string, std IO) int {
 	if std.OpenBrowser == nil {
 		std.OpenBrowser = browser.Open
 	}
-	if std.AuthDir == "" {
-		std.AuthDir = config.DefaultAuthDir()
-	}
 	if *resetAuth {
 		return resetSignIn(*configPath, std)
 	}
@@ -116,7 +113,7 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	session := oauth.NewSession(client, oauth.Options{
 		ServerURL:         cfg.ServerURL().String(),
 		ClientMetadataURL: cfg.ClientMetadataURL(),
-		Store:             tokenstore.New(std.AuthDir),
+		Store:             std.store(),
 		OpenBrowser:       std.OpenBrowser,
 		AuthTimeout:       authTimeout,
 		OnFatal:           stop,
@@ -156,6 +153,13 @@ func loadConfig(path string) (string, config.Config, error) {
 	return path, cfg, nil
 }
 
+func (std IO) store() *tokenstore.Store {
+	if std.AuthDir != "" {
+		return tokenstore.New(std.AuthDir)
+	}
+	return tokenstore.Default()
+}
+
 func resetSignIn(configPath string, std IO) int {
 	_, cfg, err := loadConfig(configPath)
 	if err != nil {
@@ -163,7 +167,7 @@ func resetSignIn(configPath string, std IO) int {
 		return ExitError
 	}
 	server := cfg.ServerURL().Redacted()
-	existed, err := tokenstore.New(std.AuthDir).Delete(cfg.ServerURL().String())
+	existed, err := std.store().Delete(cfg.ServerURL().String())
 	switch {
 	case err != nil:
 		fmt.Fprintf(std.Stderr, "mcp-bridge: delete the saved sign-in for %s: %v\n", server, err)

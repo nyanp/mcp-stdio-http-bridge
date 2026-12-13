@@ -39,19 +39,22 @@ func (dpapiFiles) open(sealed []byte) ([]byte, error) {
 }
 
 func (dpapiFiles) mkdir(dir string) error {
-	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+	userDir := filepath.Dir(dir)
+	if err := os.MkdirAll(filepath.Dir(userDir), 0o755); err != nil {
 		return err
 	}
 	sa, err := currentUserOnly("OICI")
 	if err != nil {
 		return err
 	}
-	p, err := windows.UTF16PtrFromString(dir)
-	if err != nil {
-		return err
-	}
-	if err := windows.CreateDirectory(p, sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-		return &os.PathError{Op: "mkdir", Path: dir, Err: err}
+	for _, d := range []string{userDir, dir} {
+		p, err := windows.UTF16PtrFromString(d)
+		if err != nil {
+			return err
+		}
+		if err := windows.CreateDirectory(p, sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return &os.PathError{Op: "mkdir", Path: d, Err: err}
+		}
 	}
 	return nil
 }
@@ -92,11 +95,11 @@ func (dpapiFiles) write(path string, data []byte) error {
 // currentUserOnly returns attributes whose protected DACL grants full access
 // to the current user and nobody else. inherit is the ACE inheritance flags.
 func currentUserOnly(inherit string) (*windows.SecurityAttributes, error) {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	sid, err := currentUser()
 	if err != nil {
-		return nil, fmt.Errorf("current user: %w", err)
+		return nil, err
 	}
-	sd, err := windows.SecurityDescriptorFromString(fmt.Sprintf("D:P(A;%s;FA;;;%s)", inherit, user.User.Sid))
+	sd, err := windows.SecurityDescriptorFromString(fmt.Sprintf("D:P(A;%s;FA;;;%s)", inherit, sid))
 	if err != nil {
 		return nil, fmt.Errorf("security descriptor: %w", err)
 	}
@@ -104,6 +107,15 @@ func currentUserOnly(inherit string) (*windows.SecurityAttributes, error) {
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: sd,
 	}, nil
+}
+
+// currentUser returns the current user's SID string.
+func currentUser() (string, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return "", fmt.Errorf("current user: %w", err)
+	}
+	return user.User.Sid.String(), nil
 }
 
 func blob(b []byte) *windows.DataBlob {

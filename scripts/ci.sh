@@ -49,6 +49,9 @@ step() {
 		out=$(gofmt -l .)
 		[[ -z $out ]] || { echo "gofmt needed:"; echo "$out"; return 1; } ;;
 	tidy-check) "$GO" mod tidy -diff ;;
+	dll-check)
+		out=$(git grep -nE 'NewLazyDLL\(|LoadDLL\(|LoadLibrary' -- '*.go' ':!vendor' || true)
+		[[ -z $out ]] || { echo "load Windows DLLs with windows.NewLazySystemDLL:"; echo "$out"; return 1; } ;;
 	vet) "$GO" vet ./... ;;
 	staticcheck) "$(tool staticcheck)" ./... ;;
 	test) "$GO" test -v -count=1 -shuffle=on ./... | quiet ;;
@@ -76,7 +79,7 @@ step() {
 		GOOS=windows GOARCH=amd64 "$(tool cyclonedx-gomod)" app -main cmd/mcp-bridge -licenses -json -output "$DIST/mcp-bridge.cdx.json" . ;;
 	checksums)
 		(cd "$DIST" && sha256sum mcp-bridge.exe mcp-bridge.cdx.json > SHA256SUMS && cat SHA256SUMS) ;;
-	check) for s in fmt-check tidy-check vet staticcheck vulncheck licenses; do step "$s"; done ;;
+	check) for s in fmt-check tidy-check dll-check vet staticcheck vulncheck licenses; do step "$s"; done ;;
 	dist) for s in repro vulncheck-binary sbom checksums; do step "$s"; done ;;
 	ci) for s in check test-race dist; do step "$s"; done ;;
 	*) echo "unknown step $1" >&2; return 2 ;;

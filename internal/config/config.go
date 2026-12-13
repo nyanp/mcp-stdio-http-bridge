@@ -58,11 +58,6 @@ func DefaultLogPath() string {
 	return filepath.Join(localAppData(), appDir, "logs", "mcp-bridge.log")
 }
 
-// DefaultAuthDir returns the per-user directory for saved sign-ins.
-func DefaultAuthDir() string {
-	return filepath.Join(localAppData(), appDir, "auth")
-}
-
 func localAppData() string {
 	if d := os.Getenv("LOCALAPPDATA"); d != "" {
 		return d

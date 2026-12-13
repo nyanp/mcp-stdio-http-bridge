@@ -2,8 +2,10 @@ package integration
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -533,16 +536,62 @@ func TestOAuthShutdownOpensNoBrowser(t *testing.T) {
 	e.wantBrowsers(1)
 }
 
-func TestOAuthCorruptSavedSignInSignsInAgain(t *testing.T) {
+// A record that cannot be decrypted, such as one copied from another user or
+// machine, or that decrypts to something other than a record, counts as no
+// record. Outside Windows the store does not encrypt, so both cases test a
+// corrupt record there.
+func TestOAuthBadSavedSignInSignsInAgain(t *testing.T) {
+	const content = "copied-record-content"
+	for name, save := range map[string]func(e *authEnv) error{
+		"undecryptable": func(e *authEnv) error {
+			sum := sha256.Sum256([]byte(e.mcp.URL))
+			if err := os.MkdirAll(e.authDir, 0o700); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(e.authDir, hex.EncodeToString(sum[:])), []byte(content), 0o600)
+		},
+		"unparsable": func(e *authEnv) error {
+			return tokenstore.New(e.authDir).Save(e.mcp.URL, []byte(content))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newAuthEnv(t, nil)
+			if err := save(e); err != nil {
+				t.Fatal(err)
+			}
+			h := e.start()
+			h.initialize("2025-06-18")
+			e.wantBrowsers(1)
+			logs := h.logText()
+			if !strings.Contains(logs, `level=INFO msg="ignoring a saved sign-in`) || strings.Contains(logs, "level=WARN") || strings.Contains(logs, content) {
+				t.Errorf("want one INFO line about the ignored sign-in, no warning, and none of its content:\n%s", logs)
+			}
+		})
+	}
+}
+
+// When the executable's directory is read-only, sign-in still works for this
+// run, and the log names the directory the bridge could not create.
+func TestOAuthUnwritableAuthDir(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory the test user cannot write to")
+	}
 	e := newAuthEnv(t, nil)
-	if err := tokenstore.New(e.authDir).Save(e.mcp.URL, []byte("{not json")); err != nil {
+	exeDir := filepath.Join(e.dir, "exe")
+	if err := os.Mkdir(exeDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { os.Chmod(exeDir, 0o700) })
+	e.authDir = filepath.Join(exeDir, "mcp-bridge-data", "1000", "auth")
+
 	h := e.start()
 	h.initialize("2025-06-18")
+	h.callOK(1, "ping")
+	h.stop()
 	e.wantBrowsers(1)
-	if logs, _ := os.ReadFile(h.logFile); !strings.Contains(string(logs), "saved sign-in is corrupt") {
-		t.Error("the log does not mention the corrupt sign-in")
+	want := "create the sign-in directory: mkdir " + filepath.Join(exeDir, "mcp-bridge-data") + ": permission denied"
+	if logs := h.logText(); !strings.Contains(logs, want) {
+		t.Errorf("the log does not contain %q:\n%s", want, logs)
 	}
 }
 

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/tokenstore"
 )
 
 // ErrSecurity marks a sign-in that failed a security check: a callback with
@@ -127,11 +129,13 @@ func NewSession(httpClient *http.Client, opts Options) *Session {
 	data, err := opts.Store.Load(opts.ServerURL)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, tokenstore.ErrUnreadable):
+		s.log.Info("ignoring a saved sign-in that cannot be decrypted, such as one copied from another user or machine", "err", err)
 	case err != nil:
-		s.log.Warn("the saved sign-in is unreadable; signing in again when the server asks", "err", err)
+		s.log.Warn("cannot read the saved sign-in; signing in again when the server asks", "err", err)
 	case json.Unmarshal(data, &s.rec) != nil:
 		s.rec = record{}
-		s.log.Warn("the saved sign-in is corrupt; signing in again when the server asks")
+		s.log.Info("ignoring a saved sign-in that is corrupt")
 	case s.rec.Token != nil:
 		s.log.Info("using the saved sign-in", "issuer", s.rec.Issuer)
 	}
