@@ -185,6 +185,7 @@ func TestRequestTokenKeepsResponseBodiesOutOfErrors(t *testing.T) {
 		{200, `{"access_token":"SECRET-BODY","token_type":"mac"}`, ""},
 		{200, `{"token_type":"Bearer","refresh_token":"SECRET-BODY"}`, ""},
 		{200, `SECRET-BODY`, ""},
+		{200, `{"access_token":"SECRET-BODY","token_type":"bearer"}{"access_token":"other"}`, ""},
 	}
 	for _, c := range cases {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -275,6 +276,33 @@ func TestRejectedRequestWithoutReplayableBodyIsReturned(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Errorf("%s: status %d, want the 401 as is", method, resp.StatusCode)
+		}
+	}
+}
+
+func TestGetJSONAcceptsOnlyOneDocumentWithinTheLimit(t *testing.T) {
+	const doc = `{"issuer":"https://example.org"}`
+	cases := map[string]struct {
+		body string
+		ok   bool
+	}{
+		"document":                {doc, true},
+		"trailing whitespace":     {doc + " \r\n\t", true},
+		"document at the limit":   {doc + strings.Repeat(" ", maxResponseBytes-len(doc)), true},
+		"second document":         {doc + "{}", false},
+		"trailing garbage":        {doc + "x", false},
+		"document past the limit": {doc + strings.Repeat(" ", maxResponseBytes-len(doc)+1), false},
+	}
+	for name, c := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, c.body)
+		}))
+		var m oauthex.AuthServerMeta
+		found, err := getJSON(t.Context(), srv.Client(), srv.URL, &m)
+		srv.Close()
+		if found != c.ok || (err == nil) != c.ok {
+			t.Errorf("%s: getJSON = %v, %v; want ok=%v", name, found, err, c.ok)
 		}
 	}
 }

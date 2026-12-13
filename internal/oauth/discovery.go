@@ -140,10 +140,23 @@ func getJSON(ctx context.Context, hc *http.Client, rawURL string, v any) (bool, 
 	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt != "application/json" {
 		return false, fmt.Errorf("GET %s: content type %q is not application/json", rawURL, mt)
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(v); err != nil {
+	if err := readJSON(resp.Body, v); err != nil {
 		return false, fmt.Errorf("GET %s: %w", rawURL, err)
 	}
 	return true, nil
+}
+
+// readJSON decodes r into v. r must hold exactly one JSON value, optionally
+// surrounded by whitespace, in at most maxResponseBytes.
+func readJSON(r io.Reader, v any) error {
+	data, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxResponseBytes {
+		return fmt.Errorf("the response is larger than %d bytes", maxResponseBytes)
+	}
+	return json.Unmarshal(data, v)
 }
 
 func checkPRM(server *url.URL, prm *oauthex.ProtectedResourceMetadata) error {

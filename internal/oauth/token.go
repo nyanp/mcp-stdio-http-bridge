@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -67,7 +66,7 @@ func requestToken(ctx context.Context, hc *http.Client, endpoint string, c *clie
 		Error            string      `json:"error"`
 		ErrorDescription string      `json:"error_description"`
 	}
-	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&body)
+	decodeErr := readJSON(resp.Body, &body)
 	switch {
 	case resp.StatusCode != http.StatusOK && body.Error != "":
 		return nil, &tokenError{code: body.Error, description: truncate(body.ErrorDescription, 200)}
