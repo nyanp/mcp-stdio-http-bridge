@@ -4,7 +4,6 @@
 package mockmcp
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -37,27 +36,25 @@ type Header struct {
 	ProtocolVersion string
 }
 
-// TLSServer is an HTTPS server whose certificate comes from a test CA.
+// TLSServer is an HTTPS server whose certificate comes from the test CA.
 type TLSServer struct {
-	URL     string
-	CAPEM   []byte
-	RootCAs *x509.CertPool
+	URL string
 }
 
-// StartTLS serves h over HTTPS at path /mcp with a certificate from a new
+// StartTLS serves h over HTTPS at path /mcp with a fresh certificate from the
 // test CA, and stops the server when the test ends.
 func StartTLS(t testing.TB, h http.Handler) *TLSServer {
-	tlsConfig, caPEM := newTLS(t)
-	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM(caPEM)
 	srv := httptest.NewUnstartedServer(h)
-	srv.TLS = tlsConfig
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{testCA().issue(time.Now().Add(time.Hour), "127.0.0.1", "::1", "localhost", TestHost)},
+	}
 	srv.StartTLS()
 	t.Cleanup(func() {
 		srv.CloseClientConnections()
 		srv.Close()
 	})
-	return &TLSServer{URL: srv.URL + "/mcp", CAPEM: caPEM, RootCAs: pool}
+	return &TLSServer{URL: srv.URL + "/mcp"}
 }
 
 // Server is a running scripted mock. Create it with New.
@@ -82,10 +79,9 @@ type Server struct {
 
 type Handler func(*Exchange)
 
-// New starts a TLS server with a certificate from a fresh test CA. Its
-// default initialize handler returns InitializeResult(version) for the
-// client's version and assigns SessionID. Unknown methods get JSON-RPC error
-// -32601.
+// New starts a TLS server with a certificate from the test CA. Its default
+// initialize handler returns InitializeResult(version) for the client's
+// version and assigns SessionID. Unknown methods get JSON-RPC error -32601.
 func New(t testing.TB) *Server {
 	s := &Server{
 		Received: make(chan jsonrpc.Message, 256),
@@ -362,58 +358,73 @@ func mustJSON(v any) json.RawMessage {
 	return data
 }
 
-func newTLS(t testing.TB) (*tls.Config, []byte) {
-	t.Helper()
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+// TestHost is a name in the reserved .test domain. Server certificates are
+// valid for it, and it resolves nowhere, so a request to it succeeds only
+// through a proxy that routes it to 127.0.0.1.
+const TestHost = "mcp.test"
+
+// CAPEM returns the PEM certificate of the test CA. Each test process has one
+// test CA with a random serial number.
+func CAPEM() []byte { return testCA().pem }
+
+var testCA = sync.OnceValue(newAuthority)
+
+type authority struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+	pem  []byte
+}
+
+func newAuthority() *authority {
+	key := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
 	now := time.Now()
-	caTemplate := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
+	tmpl := &x509.Certificate{
+		SerialNumber:          randomSerial(),
 		Subject:               pkix.Name{CommonName: "mcp-bridge test CA"},
-		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(time.Hour),
+		NotBefore:             now.Add(-48 * time.Hour),
+		NotAfter:              now.Add(48 * time.Hour),
 		IsCA:                  true,
 		KeyUsage:              x509.KeyUsageCertSign,
 		BasicConstraintsValid: true,
 	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
-	if err != nil {
-		t.Fatal(err)
+	der := must(x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key))
+	return &authority{
+		cert: must(x509.ParseCertificate(der)),
+		key:  key,
+		pem:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 	}
-	ca, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leafTemplate := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(time.Hour),
+}
+
+func (a *authority) issue(notAfter time.Time, names ...string) tls.Certificate {
+	key := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+	tmpl := &x509.Certificate{
+		SerialNumber: randomSerial(),
+		Subject:      pkix.Name{CommonName: names[0]},
+		NotBefore:    notAfter.Add(-2 * time.Hour),
+		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
-		DNSNames:     []string{"localhost"},
 	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, ca, &leafKey.PublicKey, caKey)
+	for _, name := range names {
+		if ip := net.ParseIP(name); ip != nil {
+			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
+		} else {
+			tmpl.DNSNames = append(tmpl.DNSNames, name)
+		}
+	}
+	der := must(x509.CreateCertificate(rand.Reader, tmpl, a.cert, &key.PublicKey, a.key))
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func randomSerial() *big.Int {
+	return must(rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128)))
+}
+
+func must[T any](v T, err error) T {
 	if err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
-	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		Certificates: []tls.Certificate{{
-			Certificate: [][]byte{leafDER},
-			PrivateKey:  leafKey,
-		}},
-	}
-	var caPEM bytes.Buffer
-	pem.Encode(&caPEM, &pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	return cfg, caPEM.Bytes()
+	return v
 }
 
 func (h Header) String() string {

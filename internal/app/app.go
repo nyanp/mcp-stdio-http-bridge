@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,13 +36,11 @@ const (
 	ExitUsage = 2
 )
 
-// IO is what the bridge reads and writes. HTTPClient is nil in production,
-// which selects bridge.NewHTTPClient(nil).
+// IO is what the bridge reads and writes.
 type IO struct {
-	Stdin      io.ReadCloser
-	Stdout     io.WriteCloser
-	Stderr     io.Writer
-	HTTPClient *http.Client
+	Stdin  io.ReadCloser
+	Stdout io.WriteCloser
+	Stderr io.Writer
 }
 
 // Run runs mcp-bridge with args and returns its exit code. It returns when
@@ -92,10 +89,7 @@ func serve(ctx context.Context, configPath string, std IO, log *slog.Logger) err
 	}
 	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile())
 
-	client := std.HTTPClient
-	if client == nil {
-		client = bridge.NewHTTPClient(cfg.RootCAs())
-	}
+	client := bridge.NewHTTPClient(cfg.RootCAs())
 	local, err := (&mcp.IOTransport{Reader: std.Stdin, Writer: std.Stdout}).Connect(ctx)
 	if err != nil {
 		return err

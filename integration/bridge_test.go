@@ -21,7 +21,7 @@ func TestInitializePassesRemoteResultThrough(t *testing.T) {
 		t.Run(version, func(t *testing.T) {
 			forEachMode(t, func(t *testing.T, m mode) {
 				srv := mockmcp.New(t)
-				h := startBridge(t, m, srv.TLSServer)
+				h := startBridge(t, m, srv.URL)
 				res := h.initialize(version)
 
 				var got, want any
@@ -61,7 +61,7 @@ func TestToolsListAndCall(t *testing.T) {
 			json.Unmarshal(e.Request.Params, &p)
 			e.Reply(map[string]any{"content": []any{map[string]any{"type": "text", "text": string(p.Arguments)}}})
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.initialize("2025-06-18")
 
 		res := h.call("list", "tools/list", nil)
@@ -85,7 +85,7 @@ func TestNotificationsBothDirections(t *testing.T) {
 			st.Send(mockmcp.Notification("notifications/message", map[string]any{"level": "info", "data": "hello"}))
 			e.ReplyOn(st, map[string]any{"content": []any{}})
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.initialize("2025-06-18")
 
 		received(t, srv, "notifications/initialized", isMethod("notifications/initialized"))
@@ -115,7 +115,7 @@ func TestCancellationFromHost(t *testing.T) {
 			close(started)
 			e.Wait(nil)
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.initialize("2025-06-18")
 
 		h.send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"slow","_meta":{"progressToken":1}}}`)
@@ -146,7 +146,7 @@ func TestServerInitiatedRequestAndCancellation(t *testing.T) {
 			st.Send(mockmcp.Notification("notifications/cancelled", map[string]any{"requestId": "elicit-2"}))
 			e.ReplyOn(st, map[string]any{"content": []any{map[string]any{"type": "text", "text": string(answer.Result)}}})
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.initialize("2025-06-18")
 
 		h.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask"}}`)
@@ -179,7 +179,7 @@ func TestServerRequestDuringInitialize(t *testing.T) {
 			}
 			e.ReplyOn(st, mockmcp.InitializeResult("2025-06-18"))
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.send(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`)
 		ping := h.request("ping")
 		h.sendMsg(&jsonrpc.Response{ID: ping.ID, Result: json.RawMessage(`{}`)})
@@ -225,7 +225,7 @@ func TestRemoteFailuresBecomeJSONRPCErrors(t *testing.T) {
 			forEachMode(t, func(t *testing.T, m mode) {
 				srv := mockmcp.New(t)
 				srv.Handle("tools/call", c.h)
-				h := startBridge(t, m, srv.TLSServer)
+				h := startBridge(t, m, srv.URL)
 				h.initialize("2025-06-18")
 				res := h.call(1, "tools/call", map[string]any{"name": "x"})
 				rpcErr := wireError(res)
@@ -268,7 +268,7 @@ func TestSSEFraming(t *testing.T) {
 					}
 					e.Stream().SendRaw(raw)
 				})
-				h := startBridge(t, m, srv.TLSServer)
+				h := startBridge(t, m, srv.URL)
 				h.initialize("2025-06-18")
 				res := h.call(1, "tools/call", map[string]any{"name": "x"})
 				if res.Error != nil || string(res.Result) != `{"ok":true}` {
@@ -287,7 +287,7 @@ func TestExpiredSessionFailsAndExits(t *testing.T) {
 				if via == "GET" {
 					srv.SetGETStatus(http.StatusNotFound)
 				}
-				h := startBridge(t, m, srv.TLSServer)
+				h := startBridge(t, m, srv.URL)
 				h.initialize("2025-06-18")
 				if via == "POST" {
 					received(t, srv, "notifications/initialized", isMethod("notifications/initialized"))
@@ -309,7 +309,7 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 	t.Run("idle", func(t *testing.T) {
 		forEachMode(t, func(t *testing.T, m mode) {
 			srv := mockmcp.New(t)
-			h := startBridge(t, m, srv.TLSServer)
+			h := startBridge(t, m, srv.URL)
 			h.initialize("2025-06-18")
 			h.send(`{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`)
 			h.p.stdin.Close()
@@ -330,7 +330,7 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 				close(stalled)
 				e.Wait(nil)
 			})
-			h := startBridge(t, m, srv.TLSServer)
+			h := startBridge(t, m, srv.URL)
 			h.initialize("2025-06-18")
 			h.send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"}}`)
 			within(t, "stalled call", stalled)
@@ -350,7 +350,7 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 				close(stalled)
 				e.Wait(nil)
 			})
-			h := startBridge(t, m, srv.TLSServer)
+			h := startBridge(t, m, srv.URL)
 			h.send(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`)
 			within(t, "stalled initialize", stalled)
 			h.request("notifications/message")
@@ -382,7 +382,7 @@ func TestInvalidConfigExitsWithoutStdout(t *testing.T) {
 				if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				h := startWithArgs(t, m, dir, nil, "--config", path)
+				h := startWithArgs(t, m, dir, "--config", path)
 				if code := h.wait(); code != 1 {
 					t.Errorf("exit code = %d, want 1", code)
 				}
@@ -401,7 +401,7 @@ func TestInvalidConfigExitsWithoutStdout(t *testing.T) {
 func TestVersionFlag(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		dir := t.TempDir()
-		p := m.start(t, dir, []string{"--version"}, nil)
+		p := m.start(t, dir, []string{"--version"})
 		out := make(chan string, 1)
 		go func() {
 			data, _ := readAll(p.stdout)
@@ -428,7 +428,7 @@ func TestVersionFlag(t *testing.T) {
 func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{{"--no-such-flag"}, {"extra"}} {
 		forEachMode(t, func(t *testing.T, m mode) {
-			p := m.start(t, t.TempDir(), args, nil)
+			p := m.start(t, t.TempDir(), args)
 			go readAll(p.stdout)
 			p.stdin.Close()
 			if code := within(t, "exit", (<-chan int)(p.exited)); code != 2 {
