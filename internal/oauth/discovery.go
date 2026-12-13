@@ -174,8 +174,10 @@ func resourceCovers(resource, server *url.URL) bool {
 	return strings.HasPrefix(withSlash(server.Path), withSlash(resource.Path))
 }
 
+// checkASMeta requires the metadata's issuer to equal issuer exactly, as RFC
+// 8414 section 3.3 says. mcp-remote ignores a trailing slash.
 func checkASMeta(meta *oauthex.AuthServerMeta, issuer string) error {
-	if strings.TrimSuffix(meta.Issuer, "/") != strings.TrimSuffix(issuer, "/") {
+	if meta.Issuer != issuer {
 		return fmt.Errorf("%w: authorization server metadata names issuer %q, not %q", ErrSecurity, meta.Issuer, issuer)
 	}
 	for _, e := range []struct{ name, url string }{

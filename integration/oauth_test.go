@@ -342,6 +342,9 @@ func TestOAuthSecurityFailuresStopTheBridge(t *testing.T) {
 		{"metadata for another issuer", func(as *mockoauth.Server) {
 			as.EditMetadata(func(m map[string]any) { m["issuer"] = "https://other.example.com/oauth" })
 		}, 0},
+		{"metadata issuer with a slash added", func(as *mockoauth.Server) {
+			as.EditMetadata(func(m map[string]any) { m["issuer"] = as.Issuer + "/" })
+		}, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -356,6 +359,9 @@ func TestOAuthSecurityFailuresStopTheBridge(t *testing.T) {
 				t.Errorf("stderr = %q, want a security error", h.p.stderr.String())
 			}
 			e.wantBrowsers(c.browsers)
+			if st := e.as.Stats(); c.browsers == 0 && (st.Registrations != 0 || st.Authorizations != 0) {
+				t.Errorf("stats = %+v, want no registration or authorization", st)
+			}
 		})
 	}
 }

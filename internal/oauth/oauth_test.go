@@ -70,9 +70,6 @@ func TestCheckASMeta(t *testing.T) {
 	if err := checkASMeta(valid(), issuer); err != nil {
 		t.Fatalf("valid metadata: %v", err)
 	}
-	if err := checkASMeta(valid(), issuer+"/"); err != nil {
-		t.Errorf("trailing slash on the issuer: %v", err)
-	}
 	cases := map[string]struct {
 		edit     func(*oauthex.AuthServerMeta)
 		security bool
@@ -80,6 +77,7 @@ func TestCheckASMeta(t *testing.T) {
 	}{
 		"other issuer":              {func(m *oauthex.AuthServerMeta) { m.Issuer = "https://evil.example.com/tenant" }, true, false},
 		"issuer with another path":  {func(m *oauthex.AuthServerMeta) { m.Issuer = "https://auth.example.com" }, true, false},
+		"issuer with a slash added": {func(m *oauthex.AuthServerMeta) { m.Issuer = issuer + "/" }, true, false},
 		"http authorization":        {func(m *oauthex.AuthServerMeta) { m.AuthorizationEndpoint = "http://auth.example.com/a" }, false, false},
 		"http token":                {func(m *oauthex.AuthServerMeta) { m.TokenEndpoint = "http://auth.example.com/t" }, false, false},
 		"http registration":         {func(m *oauthex.AuthServerMeta) { m.RegistrationEndpoint = "http://auth.example.com/r" }, false, false},
