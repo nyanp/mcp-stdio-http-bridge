@@ -1,10 +1,19 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestParseServerURL(t *testing.T) {
@@ -47,14 +56,7 @@ func TestParseServerURL(t *testing.T) {
 }
 
 func TestLoad(t *testing.T) {
-	write := func(t *testing.T, body string) string {
-		p := filepath.Join(t.TempDir(), "config.json")
-		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	cfg, err := Load(write(t, `{"server_url":"https://customer.example.com/mcp"}`))
+	cfg, err := Load(writeFile(t, `{"server_url":"https://customer.example.com/mcp"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,11 +75,119 @@ func TestLoad(t *testing.T) {
 		"array":         `["https://a.example/mcp"]`,
 		"null url":      `{"server_url":null}`,
 	} {
-		if _, err := Load(write(t, body)); err == nil {
+		if _, err := Load(writeFile(t, body)); err == nil {
 			t.Errorf("%s: Load succeeded, want error", name)
 		}
 	}
 	if _, err := Load(filepath.Join(t.TempDir(), "missing.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing file: err = %v, want ErrNotExist", err)
 	}
+}
+
+func TestLoadCAFile(t *testing.T) {
+	ca, caPEM := newCA(t)
+	_, otherPEM := newCA(t)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1, 2, 3}})
+	badCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1, 2, 3}})
+	load := func(t *testing.T, caFile string, bundle []byte) (Config, error) {
+		dir := t.TempDir()
+		if bundle != nil {
+			if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "certs", "ca.pem"), bundle, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfgPath := filepath.Join(dir, "config.json")
+		body := fmt.Appendf(nil, `{"server_url":"https://a.example/mcp","ca_file":%q}`, caFile)
+		if err := os.WriteFile(cfgPath, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(cfgPath)
+	}
+
+	t.Run("relative to the config directory", func(t *testing.T) {
+		cfg, err := load(t, filepath.Join("certs", "ca.pem"), append(append(append([]byte("\n"), otherPEM...), caPEM...), "\r\n"...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(cfg.CAFile()); err != nil || !filepath.IsAbs(cfg.CAFile()) {
+			t.Errorf("CAFile = %q (%v), want the absolute path of the bundle", cfg.CAFile(), err)
+		}
+		if _, err := ca.Verify(x509.VerifyOptions{Roots: cfg.RootCAs()}); err != nil {
+			t.Errorf("the bundle's CA is not trusted: %v", err)
+		}
+	})
+
+	t.Run("absent", func(t *testing.T) {
+		cfg, err := Load(writeFile(t, `{"server_url":"https://a.example/mcp"}`))
+		if err != nil || cfg.RootCAs() != nil || cfg.CAFile() != "" {
+			t.Errorf("Load = %v, %v, %q; want no pool and no ca_file", err, cfg.RootCAs(), cfg.CAFile())
+		}
+	})
+
+	if _, err := load(t, "missing.pem", nil); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing file: err = %v, want ErrNotExist", err)
+	}
+	for name, bundle := range map[string][]byte{
+		"empty":            {},
+		"whitespace":       []byte(" \n\t\r\n"),
+		"not PEM":          []byte("not a certificate"),
+		"private key":      keyPEM,
+		"key after cert":   append(append([]byte{}, caPEM...), keyPEM...),
+		"garbage after":    append(append([]byte{}, caPEM...), "trailing"...),
+		"garbage before":   append([]byte("Bag Attributes\n"), caPEM...),
+		"garbage between":  append(append(append([]byte{}, caPEM...), "junk\n"...), otherPEM...),
+		"unparsable cert":  badCertPEM,
+		"broken then good": append([]byte("-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"), caPEM...),
+	} {
+		if _, err := load(t, filepath.Join("certs", "ca.pem"), bundle); err == nil {
+			t.Errorf("%s: Load succeeded, want error", name)
+		}
+	}
+	for name, body := range map[string]string{
+		"empty path": `{"server_url":"https://a.example/mcp","ca_file":""}`,
+		"null path":  `{"server_url":"https://a.example/mcp","ca_file":null}`,
+		"not string": `{"server_url":"https://a.example/mcp","ca_file":1}`,
+	} {
+		if _, err := Load(writeFile(t, body)); err == nil {
+			t.Errorf("%s: Load succeeded, want error", name)
+		}
+	}
+}
+
+func writeFile(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func newCA(t *testing.T) (*x509.Certificate, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "config test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }

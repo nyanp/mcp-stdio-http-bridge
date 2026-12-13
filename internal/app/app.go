@@ -90,11 +90,11 @@ func serve(ctx context.Context, configPath string, std IO, log *slog.Logger) err
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
-	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted())
+	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile())
 
 	client := std.HTTPClient
 	if client == nil {
-		client = bridge.NewHTTPClient(nil)
+		client = bridge.NewHTTPClient(cfg.RootCAs())
 	}
 	local, err := (&mcp.IOTransport{Reader: std.Stdin, Writer: std.Stdout}).Connect(ctx)
 	if err != nil {

@@ -3,7 +3,9 @@ package config
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -46,15 +48,25 @@ func localAppData() string {
 
 type Config struct {
 	serverURL *url.URL
+	caFile    string
+	rootCAs   *x509.CertPool
 }
 
 // ServerURL returns the validated server URL.
 func (c Config) ServerURL() *url.URL { return c.serverURL }
 
+// CAFile returns the path of the ca_file bundle, or "" when the config has
+// none.
+func (c Config) CAFile() string { return c.caFile }
+
+// RootCAs returns the operating system's trust store plus the certificates in
+// ca_file, or nil when the config has no ca_file.
+func (c Config) RootCAs() *x509.CertPool { return c.rootCAs }
+
 // Load reads and validates the JSON configuration at path. Keys must match
 // exactly, because encoding/json would otherwise accept "SERVER_URL" for
 // "server_url". Unknown keys, trailing data, and invalid server URLs are
-// errors.
+// errors. A relative ca_file is relative to the config file's directory.
 func Load(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -69,11 +81,19 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: trailing data after JSON object", path)
 	}
 	var serverURL string
+	var caFile *string
 	for key, raw := range fields {
 		switch key {
 		case "server_url":
 			if err := json.Unmarshal(raw, &serverURL); err != nil {
 				return Config{}, fmt.Errorf("%s: server_url: %w", path, err)
+			}
+		case "ca_file":
+			if err := json.Unmarshal(raw, &caFile); err != nil {
+				return Config{}, fmt.Errorf("%s: ca_file: %w", path, err)
+			}
+			if caFile == nil || *caFile == "" {
+				return Config{}, fmt.Errorf("%s: ca_file must be a file path", path)
 			}
 		default:
 			return Config{}, fmt.Errorf("%s: unknown key %q", path, key)
@@ -83,7 +103,48 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("%s: server_url: %w", path, err)
 	}
-	return Config{serverURL: u}, nil
+	cfg := Config{serverURL: u}
+	if caFile != nil {
+		cfg.caFile = *caFile
+		if !filepath.IsAbs(cfg.caFile) {
+			cfg.caFile = filepath.Join(filepath.Dir(path), cfg.caFile)
+		}
+		if cfg.rootCAs, err = loadRootCAs(cfg.caFile); err != nil {
+			return Config{}, fmt.Errorf("%s: ca_file: %w", path, err)
+		}
+	}
+	return cfg, nil
+}
+
+var pemBegin = []byte("-----BEGIN ")
+
+func loadRootCAs(path string) (*x509.CertPool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		pool = x509.NewCertPool()
+	}
+	rest := bytes.TrimSpace(data)
+	if len(rest) == 0 {
+		return nil, fmt.Errorf("%s: no certificates", path)
+	}
+	for n := 1; len(rest) > 0; n++ {
+		block, next := pem.Decode(rest)
+		if block == nil || !bytes.HasPrefix(rest, pemBegin) || bytes.Count(rest[:len(rest)-len(next)], pemBegin) != 1 ||
+			block.Type != "CERTIFICATE" || len(block.Headers) > 0 {
+			return nil, fmt.Errorf("%s: block %d is not a PEM CERTIFICATE block", path, n)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("%s: certificate %d: %w", path, n, err)
+		}
+		pool.AddCert(cert)
+		rest = bytes.TrimSpace(next)
+	}
+	return pool, nil
 }
 
 // ErrInvalidServerURL is wrapped by every ParseServerURL failure.
