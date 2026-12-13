@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -244,6 +245,31 @@ func TestRemoteFailuresBecomeJSONRPCErrors(t *testing.T) {
 				}
 				if res := h.call(2, "ping", nil); res.Error != nil {
 					t.Errorf("ping after failure: %v", res.Error)
+				}
+			})
+		})
+	}
+}
+
+func TestTLSFailuresAreClassified(t *testing.T) {
+	cases := []struct {
+		name  string
+		opts  mockmcp.TLSOptions
+		class string
+	}{
+		{"untrusted root", mockmcp.TLSOptions{Leaf: mockmcp.UntrustedCA}, "tls_unknown_authority"},
+		{"hostname mismatch", mockmcp.TLSOptions{Leaf: mockmcp.WrongHost}, "tls_hostname_mismatch"},
+		{"expired", mockmcp.TLSOptions{Leaf: mockmcp.Expired}, "tls_expired"},
+		{"TLS 1.0 only", mockmcp.TLSOptions{MaxVersion: tls.VersionTLS10}, "tls_handshake"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			forEachMode(t, func(t *testing.T, m mode) {
+				srv := mockmcp.StartTLS(t, http.NotFoundHandler(), c.opts)
+				h := startBridge(t, m, srv.URL)
+				h.initializeFails()
+				if got := h.errorClass(); got != c.class {
+					t.Errorf("class = %q, want %q", got, c.class)
 				}
 			})
 		})

@@ -3,8 +3,8 @@ package integration
 import (
 	"encoding/base64"
 	"net"
+	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
 
@@ -51,6 +51,61 @@ func TestEnvProxyCredentials(t *testing.T) {
 	}
 }
 
+func TestNoProxyBypassesEnvProxy(t *testing.T) {
+	srv := mockmcp.New(t)
+	proxy := mockmcp.StartProxy(t)
+	h := startBridge(t, binary("HTTPS_PROXY="+proxy.URL, "NO_PROXY="+mockmcp.TestHost), onTestHost(t, srv.URL))
+	h.initializeFails()
+	if got := h.errorClass(); got != "dns" {
+		t.Errorf("class = %q, want dns", got)
+	}
+	if n := len(proxy.Connects); n != 0 {
+		t.Errorf("the proxy got %d CONNECT requests, want none", n)
+	}
+}
+
+func TestProxyFailuresAreClassified(t *testing.T) {
+	refusing := func(status int) func(t *testing.T) string {
+		return func(t *testing.T) string {
+			p := mockmcp.StartProxy(t)
+			p.SetStatus(status)
+			return p.URL
+		}
+	}
+	closedPort := func(t *testing.T) string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		return "http://" + l.Addr().String()
+	}
+	for _, c := range []struct {
+		name  string
+		proxy func(t *testing.T) string
+		class string
+		exits bool
+	}{
+		{"407", refusing(http.StatusProxyAuthRequired), "proxy_auth_required", true},
+		{"502", refusing(http.StatusBadGateway), "proxy", false},
+		{"unreachable", closedPort, "proxy", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := mockmcp.New(t)
+			h := startBridge(t, binary("HTTPS_PROXY="+c.proxy(t)), onTestHost(t, srv.URL))
+			h.initializeFails()
+			if got := h.errorClass(); got != c.class {
+				t.Errorf("class = %q, want %q", got, c.class)
+			}
+			if c.exits {
+				if code := h.wait(); code != 1 {
+					t.Errorf("exit code = %d, want 1", code)
+				}
+			}
+		})
+	}
+}
+
 func onTestHost(t *testing.T, raw string) string {
 	t.Helper()
 	u, err := url.Parse(raw)
@@ -68,13 +123,4 @@ func hostPort(t *testing.T, raw string) string {
 		t.Fatal(err)
 	}
 	return u.Host
-}
-
-func (h *host) logText() string {
-	h.t.Helper()
-	data, err := os.ReadFile(h.logFile)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	return string(data)
 }

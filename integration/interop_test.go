@@ -50,7 +50,7 @@ func testInterop(t *testing.T, m mode, version string) {
 
 	getOpened := make(chan struct{}, 1)
 	sdkHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	ts := mockmcp.StartTLS(t, &sdkProxy{handler: sdkHandler, getOpened: getOpened})
+	ts := mockmcp.StartTLS(t, &sdkProxy{handler: sdkHandler, getOpened: getOpened}, mockmcp.TLSOptions{})
 	h := startBridge(t, m, ts.URL)
 	res := h.initialize(version)
 	var init struct {

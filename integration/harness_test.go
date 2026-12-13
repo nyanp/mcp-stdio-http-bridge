@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sync"
@@ -319,16 +320,47 @@ func (h *host) call(id any, method string, params any) *jsonrpc.Response {
 
 func (h *host) initialize(version string) *jsonrpc.Response {
 	h.t.Helper()
-	res := h.call(0, "initialize", map[string]any{
-		"protocolVersion": version,
-		"clientInfo":      map[string]any{"name": "claude-ai", "version": "0.1.0"},
-		"capabilities":    map[string]any{"elicitation": map[string]any{}, "roots": map[string]any{"listChanged": true}},
-	})
+	res := h.call(0, "initialize", initializeParams(version))
 	if res.Error != nil {
 		h.t.Fatalf("initialize: %v", res.Error)
 	}
 	h.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	return res
+}
+
+func (h *host) initializeFails() {
+	h.t.Helper()
+	res := h.call(0, "initialize", initializeParams("2025-06-18"))
+	if e := wireError(res); e == nil || e.Code != jsonrpc.CodeInternalError {
+		h.t.Fatalf("initialize = %s %v, want a -32603 error", res.Result, res.Error)
+	}
+}
+
+func initializeParams(version string) map[string]any {
+	return map[string]any{
+		"protocolVersion": version,
+		"clientInfo":      map[string]any{"name": "claude-ai", "version": "0.1.0"},
+		"capabilities":    map[string]any{"elicitation": map[string]any{}, "roots": map[string]any{"listChanged": true}},
+	}
+}
+
+func (h *host) logText() string {
+	h.t.Helper()
+	data, err := os.ReadFile(h.logFile)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(data)
+}
+
+var logClass = regexp.MustCompile(`\bclass=(\S+)`)
+
+func (h *host) errorClass() string {
+	h.t.Helper()
+	if m := logClass.FindStringSubmatch(h.logText()); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 func (h *host) wait() int {

@@ -41,13 +41,37 @@ type TLSServer struct {
 	URL string
 }
 
-// StartTLS serves h over HTTPS at path /mcp with a fresh certificate from the
-// test CA, and stops the server when the test ends.
-func StartTLS(t testing.TB, h http.Handler) *TLSServer {
+// Leaf selects the certificate a test server presents.
+type Leaf int
+
+const (
+	// Trusted is a valid certificate from the test CA.
+	Trusted Leaf = iota
+	// UntrustedCA is a valid certificate from a CA that nothing trusts.
+	UntrustedCA
+	// WrongHost is a certificate from the test CA for another host name.
+	WrongHost
+	// Expired is a certificate from the test CA that expired an hour ago.
+	Expired
+)
+
+// TLSOptions configure StartTLS. The zero value serves a trusted certificate
+// over TLS 1.2 or later.
+type TLSOptions struct {
+	Leaf Leaf
+	// MaxVersion caps the TLS version, and lowers the minimum to the cap, so
+	// tls.VersionTLS10 makes a TLS 1.0-only server.
+	MaxVersion uint16
+}
+
+// StartTLS serves h over HTTPS at path /mcp with a fresh certificate, and
+// stops the server when the test ends.
+func StartTLS(t testing.TB, h http.Handler, opts TLSOptions) *TLSServer {
 	srv := httptest.NewUnstartedServer(h)
-	srv.TLS = &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{testCA().issue(time.Now().Add(time.Hour), "127.0.0.1", "::1", "localhost", TestHost)},
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{opts.Leaf.issue()}}
+	if opts.MaxVersion != 0 {
+		srv.TLS.MaxVersion = opts.MaxVersion
+		srv.TLS.MinVersion = min(srv.TLS.MinVersion, opts.MaxVersion)
 	}
 	srv.StartTLS()
 	t.Cleanup(func() {
@@ -55,6 +79,20 @@ func StartTLS(t testing.TB, h http.Handler) *TLSServer {
 		srv.Close()
 	})
 	return &TLSServer{URL: srv.URL + "/mcp"}
+}
+
+func (l Leaf) issue() tls.Certificate {
+	valid := time.Now().Add(time.Hour)
+	names := []string{"127.0.0.1", "::1", "localhost", TestHost}
+	switch l {
+	case UntrustedCA:
+		return newAuthority().issue(valid, names...)
+	case WrongHost:
+		return testCA().issue(valid, "wrong.test")
+	case Expired:
+		return testCA().issue(time.Now().Add(-time.Hour), names...)
+	}
+	return testCA().issue(valid, names...)
 }
 
 // Server is a running scripted mock. Create it with New.
@@ -100,7 +138,7 @@ func New(t testing.TB) *Server {
 	})
 	s.Handle("ping", func(e *Exchange) { e.Reply(map[string]any{}) })
 
-	s.TLSServer = StartTLS(t, http.HandlerFunc(s.serveHTTP))
+	s.TLSServer = StartTLS(t, http.HandlerFunc(s.serveHTTP), TLSOptions{})
 	t.Cleanup(func() { close(s.done) })
 	return s
 }
