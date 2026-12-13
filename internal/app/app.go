@@ -19,6 +19,7 @@ import (
 
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/bridge"
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/config"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/proxy"
 )
 
 // version and buildDate are set at build time with -ldflags
@@ -93,7 +94,8 @@ func serve(ctx context.Context, configPath string, std IO, log *slog.Logger) err
 	}
 	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile())
 
-	client := bridge.NewHTTPClient(cfg.RootCAs())
+	route := proxy.Resolve(cfg.ServerURL(), log)
+	client := bridge.NewHTTPClient(route.URL, cfg.RootCAs())
 	local, err := (&mcp.IOTransport{Reader: std.Stdin, Writer: std.Stdout}).Connect(ctx)
 	if err != nil {
 		return err

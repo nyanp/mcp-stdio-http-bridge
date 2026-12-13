@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -65,14 +66,19 @@ type Remote struct {
 var _ mcp.Connection = (*Remote)(nil)
 
 // NewHTTPClient returns the client the bridge uses for the remote server. It
-// trusts rootCAs, or the operating system's trust store when rootCAs is nil.
-// It bounds connection setup but not response time, because a tool call's SSE
+// connects through proxyURL, or directly when proxyURL is nil. It trusts
+// rootCAs, or the operating system's trust store when rootCAs is nil. It
+// bounds connection setup but not response time, because a tool call's SSE
 // response stays open until the tool finishes. It refuses redirects so
 // requests reach only the configured URL.
-func NewHTTPClient(rootCAs *x509.CertPool) *http.Client {
+func NewHTTPClient(proxyURL *url.URL, rootCAs *x509.CertPool) *http.Client {
+	var proxy func(*http.Request) (*url.URL, error)
+	if proxyURL != nil {
+		proxy = http.ProxyURL(proxyURL)
+	}
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 proxy,
 			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs},
 			TLSHandshakeTimeout:   10 * time.Second,
