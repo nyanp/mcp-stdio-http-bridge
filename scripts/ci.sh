@@ -28,6 +28,8 @@ tool() {
 	echo "$bin"
 }
 
+quiet() { grep -vE '^ *(=== (RUN|PAUSE|CONT)|--- PASS)'; }
+
 windows() { CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$@"; }
 
 build_exe() {
@@ -49,8 +51,8 @@ step() {
 	tidy-check) "$GO" mod tidy -diff ;;
 	vet) "$GO" vet ./... ;;
 	staticcheck) "$(tool staticcheck)" ./... ;;
-	test) "$GO" test -count=1 -shuffle=on ./... ;;
-	test-race) CGO_ENABLED=1 "$GO" test -race -count=1 -shuffle=on ./... ;;
+	test) "$GO" test -v -count=1 -shuffle=on ./... | quiet ;;
+	test-race) CGO_ENABLED=1 "$GO" test -v -race -count=1 -shuffle=on ./... | quiet ;;
 	build) build_exe "$EXE" ;;
 	repro)
 		build_exe "$EXE"
