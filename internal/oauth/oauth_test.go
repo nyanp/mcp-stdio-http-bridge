@@ -314,3 +314,54 @@ func TestFetchASMetaWithoutMetadataFails(t *testing.T) {
 		}
 	}
 }
+
+func TestMetadataURLsAreValidated(t *testing.T) {
+	server, _ := url.Parse("https://mcp.example.com/mcp")
+	check := map[string]func(bad string) error{
+		"issuer": func(bad string) error {
+			return checkASMeta(&oauthex.AuthServerMeta{Issuer: bad, AuthorizationEndpoint: "https://as.example/a", TokenEndpoint: "https://as.example/t"}, bad)
+		},
+		"authorization_endpoint": func(bad string) error {
+			return checkASMeta(&oauthex.AuthServerMeta{Issuer: "https://as.example", AuthorizationEndpoint: bad, TokenEndpoint: "https://as.example/t"}, "https://as.example")
+		},
+		"token_endpoint": func(bad string) error {
+			return checkASMeta(&oauthex.AuthServerMeta{Issuer: "https://as.example", AuthorizationEndpoint: "https://as.example/a", TokenEndpoint: bad}, "https://as.example")
+		},
+		"registration_endpoint": func(bad string) error {
+			return checkASMeta(&oauthex.AuthServerMeta{Issuer: "https://as.example", AuthorizationEndpoint: "https://as.example/a", TokenEndpoint: "https://as.example/t", RegistrationEndpoint: bad}, "https://as.example")
+		},
+		"authorization_servers": func(bad string) error {
+			return checkPRM(server, &oauthex.ProtectedResourceMetadata{Resource: server.String(), AuthorizationServers: []string{bad}})
+		},
+		"resource_metadata": func(bad string) error {
+			offline := &http.Client{Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return nil, errors.New("offline") }}}
+			_, err := fetchPRM(t.Context(), offline, server, bad)
+			return err
+		},
+	}
+	for field, check := range check {
+		for _, bad := range []string{
+			"https://as.example:65536/x",
+			"https://as.example:0/x",
+			"https://as.example:/x",
+			"https:///x",
+			"https://user@as.example/x",
+			"https://as.example/x#",
+			"http://as.example/x?client_secret=TEST_SECRET",
+		} {
+			err := check(bad)
+			switch {
+			case err == nil:
+				t.Errorf("%s %s: accepted", field, bad)
+			case strings.Contains(err.Error(), "TEST_SECRET"):
+				t.Errorf("%s %s: error %q quotes the query", field, bad, err)
+			case !strings.Contains(err.Error(), field):
+				t.Errorf("%s %s: error %q does not name the field", field, bad, err)
+			}
+		}
+	}
+	withQuery := &oauthex.AuthServerMeta{Issuer: "https://as.example", AuthorizationEndpoint: "https://as.example:8443/a?tenant=1", TokenEndpoint: "https://as.example/t?v=2"}
+	if err := checkASMeta(withQuery, withQuery.Issuer); err != nil {
+		t.Errorf("endpoints with a port and a query: %v", err)
+	}
+}

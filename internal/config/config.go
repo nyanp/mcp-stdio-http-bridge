@@ -185,32 +185,41 @@ func loadRootCAs(path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+// ParseHTTPSURL accepts an absolute https URL with a host, a port of
+// 1-65535 if it has one, no user info, and no fragment. A query is allowed.
+// Its errors never quote raw.
+func ParseHTTPSURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil:
+		return nil, errors.Unwrap(err) // the *url.Error quotes raw
+	case u.Scheme != "https":
+		return nil, errors.New("scheme must be https")
+	case u.Opaque != "":
+		return nil, errors.New("must be hierarchical")
+	case u.Hostname() == "":
+		return nil, errors.New("missing host")
+	case strings.HasSuffix(u.Host, ":") || !validPort(u.Port()):
+		return nil, errors.New("port must be 1-65535")
+	case u.User != nil:
+		return nil, errors.New("user info is not allowed")
+	case strings.Contains(raw, "#"):
+		return nil, errors.New("fragment is not allowed")
+	}
+	return u, nil
+}
+
 // ErrInvalidServerURL is wrapped by every ParseServerURL failure.
 var ErrInvalidServerURL = errors.New("invalid server URL")
 
-// ParseServerURL accepts an absolute https URL with a host, an optional port,
-// and an optional path. It rejects user info, query strings, fragments, and
-// any other scheme.
+// ParseServerURL accepts what ParseHTTPSURL accepts, without a query.
 func ParseServerURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidServerURL, err)
-	}
+	u, err := ParseHTTPSURL(raw)
 	switch {
-	case u.Scheme != "https":
-		return nil, fmt.Errorf("%w: scheme must be https", ErrInvalidServerURL)
-	case u.Opaque != "":
-		return nil, fmt.Errorf("%w: must be hierarchical", ErrInvalidServerURL)
-	case u.Hostname() == "":
-		return nil, fmt.Errorf("%w: missing host", ErrInvalidServerURL)
-	case strings.HasSuffix(u.Host, ":") || !validPort(u.Port()):
-		return nil, fmt.Errorf("%w: port must be 1-65535", ErrInvalidServerURL)
-	case u.User != nil:
-		return nil, fmt.Errorf("%w: user info is not allowed", ErrInvalidServerURL)
+	case err != nil:
+		return nil, fmt.Errorf("%w: %w", ErrInvalidServerURL, err)
 	case u.RawQuery != "" || u.ForceQuery:
 		return nil, fmt.Errorf("%w: query is not allowed", ErrInvalidServerURL)
-	case u.Fragment != "" || u.RawFragment != "" || bytes.ContainsRune([]byte(raw), '#'):
-		return nil, fmt.Errorf("%w: fragment is not allowed", ErrInvalidServerURL)
 	}
 	return u, nil
 }
@@ -220,24 +229,13 @@ func ParseServerURL(raw string) (*url.URL, error) {
 var ErrInvalidClientMetadataURL = errors.New("invalid client metadata URL")
 
 // ParseClientMetadataURL accepts a URL that can serve as an OAuth client ID
-// metadata document: https, a host, a path other than "/", no user info, no
-// fragment, and no "." or ".." path segments. A query is allowed.
+// metadata document: what ParseHTTPSURL accepts, with a path other than "/"
+// and no "." or ".." path segments.
 func ParseClientMetadataURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidClientMetadataURL, err)
-	}
+	u, err := ParseHTTPSURL(raw)
 	switch {
-	case u.Scheme != "https":
-		return nil, fmt.Errorf("%w: scheme must be https", ErrInvalidClientMetadataURL)
-	case u.Opaque != "" || u.Hostname() == "":
-		return nil, fmt.Errorf("%w: missing host", ErrInvalidClientMetadataURL)
-	case strings.HasSuffix(u.Host, ":") || !validPort(u.Port()):
-		return nil, fmt.Errorf("%w: port must be 1-65535", ErrInvalidClientMetadataURL)
-	case u.User != nil:
-		return nil, fmt.Errorf("%w: user info is not allowed", ErrInvalidClientMetadataURL)
-	case u.Fragment != "" || strings.Contains(raw, "#"):
-		return nil, fmt.Errorf("%w: fragment is not allowed", ErrInvalidClientMetadataURL)
+	case err != nil:
+		return nil, fmt.Errorf("%w: %w", ErrInvalidClientMetadataURL, err)
 	case u.Path == "" || u.Path == "/":
 		return nil, fmt.Errorf("%w: path is required", ErrInvalidClientMetadataURL)
 	case slices.ContainsFunc(strings.Split(u.Path, "/"), func(s string) bool { return s == "." || s == ".." }):

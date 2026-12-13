@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/config"
 )
 
 const (
@@ -161,7 +162,7 @@ func checkPRM(server *url.URL, prm *oauthex.ProtectedResourceMetadata) error {
 	if len(prm.AuthorizationServers) == 0 {
 		return errors.New("protected resource metadata lists no authorization_servers")
 	}
-	return requireHTTPS("authorization server", prm.AuthorizationServers[0])
+	return requireHTTPS("authorization_servers", prm.AuthorizationServers[0])
 }
 
 // resourceCovers is mcp-remote's resource check: the same origin, and a path
@@ -202,10 +203,11 @@ func checkASMeta(meta *oauthex.AuthServerMeta, issuer string) error {
 	return nil
 }
 
+// requireHTTPS checks a URL from metadata or a challenge. Its error names
+// the field but not the URL, whose query may hold anything.
 func requireHTTPS(name, raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
-		return fmt.Errorf("%s %q is not an https URL", name, raw)
+	if _, err := config.ParseHTTPSURL(raw); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
 }

@@ -288,3 +288,20 @@ func newCA(t *testing.T) (*x509.Certificate, []byte) {
 	}
 	return cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
+
+func TestParseHTTPSURLErrorsDoNotQuoteTheURL(t *testing.T) {
+	for _, raw := range []string{
+		"https://example.com:65536/a?secret=TEST_SECRET",
+		"http://example.com/a?secret=TEST_SECRET",
+		"https://example.com/a?secret=TEST_SECRET#f",
+		"https://exa mple.com/a?secret=TEST_SECRET",
+		"https://example.com/a?secret=TEST_SECRET\x7f",
+	} {
+		if _, err := ParseHTTPSURL(raw); err == nil || strings.Contains(err.Error(), "TEST_SECRET") {
+			t.Errorf("ParseHTTPSURL(%q) = %v, want an error without the query", raw, err)
+		}
+	}
+	if _, err := ParseHTTPSURL("https://example.com:8443/a?b=c"); err != nil {
+		t.Errorf("a port and a query: %v", err)
+	}
+}
