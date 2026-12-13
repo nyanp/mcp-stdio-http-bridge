@@ -21,11 +21,20 @@ func (insecurePlaintextFiles) seal(data []byte) ([]byte, error) { return data, n
 
 func (insecurePlaintextFiles) open(data []byte) ([]byte, error) { return data, nil }
 
+// mkdir makes dir and its parent mode 0700, even if they already existed.
 func (insecurePlaintextFiles) mkdir(dir string) error {
 	if err := os.MkdirAll(filepath.Dir(filepath.Dir(dir)), 0o755); err != nil {
 		return err
 	}
-	return os.MkdirAll(dir, 0o700)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		if err := os.Chmod(d, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (insecurePlaintextFiles) write(path string, data []byte) error {
