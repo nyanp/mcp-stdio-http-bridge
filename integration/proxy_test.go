@@ -27,6 +27,23 @@ func TestEnvProxy(t *testing.T) {
 	}
 }
 
+func TestEnvProxyLegacySSE(t *testing.T) {
+	srv := mockmcp.NewLegacy(t)
+	proxy := mockmcp.StartProxy(t)
+	serverURL := onTestHost(t, srv.URL)
+	h := startBridge(t, binary("HTTPS_PROXY="+proxy.URL), serverURL)
+	h.initialize("2025-06-18")
+	if res := h.call(1, "ping", nil); res.Error != nil {
+		t.Fatalf("ping: %v", res.Error)
+	}
+	if c := within(t, "CONNECT", proxy.Connects); c.Target != hostPort(t, serverURL) {
+		t.Errorf("CONNECT %s, want %s", c.Target, hostPort(t, serverURL))
+	}
+	if log := h.logText(); !strings.Contains(log, "transport=sse") {
+		t.Errorf("log does not show the legacy transport:\n%s", log)
+	}
+}
+
 func TestEnvProxyCredentials(t *testing.T) {
 	srv := mockmcp.New(t)
 	proxy := mockmcp.StartProxy(t)

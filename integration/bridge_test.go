@@ -53,8 +53,8 @@ func TestInitializePassesRemoteResultThrough(t *testing.T) {
 }
 
 func TestToolsListAndCall(t *testing.T) {
-	forEachMode(t, func(t *testing.T, m mode) {
-		srv := mockmcp.New(t)
+	forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+		srv := tr.newServer(t)
 		tools := map[string]any{"tools": []any{map[string]any{
 			"name": "echo", "inputSchema": map[string]any{"type": "object"},
 			"annotations": map[string]any{"readOnlyHint": true},
@@ -67,7 +67,7 @@ func TestToolsListAndCall(t *testing.T) {
 			json.Unmarshal(e.Request.Params, &p)
 			e.Reply(map[string]any{"content": []any{map[string]any{"type": "text", "text": string(p.Arguments)}}})
 		})
-		h := startBridge(t, m, srv.URL)
+		h := tr.start(t, m, srv)
 		h.initialize("2025-06-18")
 
 		res := h.call("list", "tools/list", nil)
@@ -83,15 +83,15 @@ func TestToolsListAndCall(t *testing.T) {
 }
 
 func TestNotificationsBothDirections(t *testing.T) {
-	forEachMode(t, func(t *testing.T, m mode) {
-		srv := mockmcp.New(t)
+	forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+		srv := tr.newServer(t)
 		srv.Handle("tools/call", func(e *mockmcp.Exchange) {
 			st := e.Stream()
 			st.Send(mockmcp.Notification("notifications/progress", map[string]any{"progressToken": "tok", "progress": 1, "total": 2}))
 			st.Send(mockmcp.Notification("notifications/message", map[string]any{"level": "info", "data": "hello"}))
 			e.ReplyOn(st, map[string]any{"content": []any{}})
 		})
-		h := startBridge(t, m, srv.URL)
+		h := tr.start(t, m, srv)
 		h.initialize("2025-06-18")
 
 		received(t, srv, "notifications/initialized", isMethod("notifications/initialized"))
@@ -112,8 +112,8 @@ func TestNotificationsBothDirections(t *testing.T) {
 }
 
 func TestCancellationFromHost(t *testing.T) {
-	forEachMode(t, func(t *testing.T, m mode) {
-		srv := mockmcp.New(t)
+	forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+		srv := tr.newServer(t)
 		started := make(chan struct{})
 		srv.Handle("tools/call", func(e *mockmcp.Exchange) {
 			st := e.Stream()
@@ -121,7 +121,7 @@ func TestCancellationFromHost(t *testing.T) {
 			close(started)
 			e.Wait(nil)
 		})
-		h := startBridge(t, m, srv.URL)
+		h := tr.start(t, m, srv)
 		h.initialize("2025-06-18")
 
 		h.send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"slow","_meta":{"progressToken":1}}}`)
@@ -139,8 +139,8 @@ func TestCancellationFromHost(t *testing.T) {
 }
 
 func TestServerInitiatedRequestAndCancellation(t *testing.T) {
-	forEachMode(t, func(t *testing.T, m mode) {
-		srv := mockmcp.New(t)
+	forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+		srv := tr.newServer(t)
 		srv.Handle("tools/call", func(e *mockmcp.Exchange) {
 			st := e.Stream()
 			st.Send(mockmcp.Request("elicit-1", "elicitation/create", map[string]any{"message": "name?", "requestedSchema": map[string]any{"type": "object"}}))
@@ -152,7 +152,7 @@ func TestServerInitiatedRequestAndCancellation(t *testing.T) {
 			st.Send(mockmcp.Notification("notifications/cancelled", map[string]any{"requestId": "elicit-2"}))
 			e.ReplyOn(st, map[string]any{"content": []any{map[string]any{"type": "text", "text": string(answer.Result)}}})
 		})
-		h := startBridge(t, m, srv.URL)
+		h := tr.start(t, m, srv)
 		h.initialize("2025-06-18")
 
 		h.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask"}}`)
@@ -174,8 +174,8 @@ func TestServerInitiatedRequestAndCancellation(t *testing.T) {
 }
 
 func TestServerRequestDuringInitialize(t *testing.T) {
-	forEachMode(t, func(t *testing.T, m mode) {
-		srv := mockmcp.New(t)
+	forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+		srv := tr.newServer(t)
 		srv.Handle("initialize", func(e *mockmcp.Exchange) {
 			e.SetHeader("Mcp-Session-Id", mockmcp.SessionID)
 			st := e.Stream()
@@ -185,7 +185,7 @@ func TestServerRequestDuringInitialize(t *testing.T) {
 			}
 			e.ReplyOn(st, mockmcp.InitializeResult("2025-06-18"))
 		})
-		h := startBridge(t, m, srv.URL)
+		h := tr.start(t, m, srv)
 		h.send(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`)
 		ping := h.request("ping")
 		h.sendMsg(&jsonrpc.Response{ID: ping.ID, Result: json.RawMessage(`{}`)})
@@ -287,19 +287,23 @@ func TestSSEFraming(t *testing.T) {
 		"BOM":                  "\xef\xbb\xbfevent: message\ndata: %s\n\n",
 		"comment and no event": ": keepalive\n\ndata: %s\n\n",
 		"split data lines":     "data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":1,\"result\":{\"ok\":true}}\n\n",
+		"CRLF split after CR":  "event: message\r|\ndata: %s\r|\n\r|\n",
 	}
 	for name, frame := range cases {
 		t.Run(name, func(t *testing.T) {
-			forEachMode(t, func(t *testing.T, m mode) {
-				srv := mockmcp.New(t)
+			forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+				srv := tr.newServer(t)
 				srv.Handle("tools/call", func(e *mockmcp.Exchange) {
 					raw := frame
 					if strings.Contains(frame, "%s") {
 						raw = strings.ReplaceAll(frame, "%s", `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
 					}
-					e.Stream().SendRaw(raw)
+					st := e.Stream()
+					for part := range strings.SplitSeq(raw, "|") {
+						st.SendRaw(part)
+					}
 				})
-				h := startBridge(t, m, srv.URL)
+				h := tr.start(t, m, srv)
 				h.initialize("2025-06-18")
 				res := h.call(1, "tools/call", map[string]any{"name": "x"})
 				if res.Error != nil || string(res.Result) != `{"ok":true}` {
@@ -339,9 +343,9 @@ func TestExpiredSessionFailsAndExits(t *testing.T) {
 
 func TestStdinEOFExitsCleanly(t *testing.T) {
 	t.Run("idle", func(t *testing.T) {
-		forEachMode(t, func(t *testing.T, m mode) {
-			srv := mockmcp.New(t)
-			h := startBridge(t, m, srv.URL)
+		forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+			srv := tr.newServer(t)
+			h := tr.start(t, m, srv)
 			h.initialize("2025-06-18")
 			h.send(`{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`)
 			h.p.stdin.Close()
@@ -349,20 +353,23 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 			if code := h.wait(); code != 0 {
 				t.Errorf("exit code = %d, want 0", code)
 			}
+			if tr.name == legacySSE.name {
+				return
+			}
 			if id := within(t, "DELETE", srv.Deleted); id != mockmcp.SessionID {
 				t.Errorf("DELETE session = %q", id)
 			}
 		})
 	})
 	t.Run("during a stalled call", func(t *testing.T) {
-		forEachMode(t, func(t *testing.T, m mode) {
-			srv := mockmcp.New(t)
+		forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+			srv := tr.newServer(t)
 			stalled := make(chan struct{})
 			srv.Handle("tools/call", func(e *mockmcp.Exchange) {
 				close(stalled)
 				e.Wait(nil)
 			})
-			h := startBridge(t, m, srv.URL)
+			h := tr.start(t, m, srv)
 			h.initialize("2025-06-18")
 			h.send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"}}`)
 			within(t, "stalled call", stalled)
@@ -373,8 +380,8 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 		})
 	})
 	t.Run("during a stalled initialize", func(t *testing.T) {
-		forEachMode(t, func(t *testing.T, m mode) {
-			srv := mockmcp.New(t)
+		forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+			srv := tr.newServer(t)
 			stalled := make(chan struct{})
 			srv.Handle("initialize", func(e *mockmcp.Exchange) {
 				e.SetHeader("Mcp-Session-Id", mockmcp.SessionID)
@@ -382,13 +389,16 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 				close(stalled)
 				e.Wait(nil)
 			})
-			h := startBridge(t, m, srv.URL)
+			h := tr.start(t, m, srv)
 			h.send(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`)
 			within(t, "stalled initialize", stalled)
 			h.request("notifications/message")
 			h.p.stdin.Close()
 			if code := h.wait(); code != 0 {
 				t.Errorf("exit code = %d, want 0", code)
+			}
+			if tr.name == legacySSE.name {
+				return
 			}
 			if id := within(t, "DELETE", srv.Deleted); id != mockmcp.SessionID {
 				t.Errorf("DELETE session = %q", id)

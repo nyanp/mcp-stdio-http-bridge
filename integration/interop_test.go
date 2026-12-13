@@ -15,17 +15,31 @@ import (
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/app"
 )
 
+// sdkHandlers are the SDK's server transports. The bridge runs with the
+// default transport, auto, so the SSE handler also covers the fallback: it
+// answers 405 to a POST without a session.
+var sdkHandlers = map[string]func(*mcp.Server) http.Handler{
+	"streamable": func(s *mcp.Server) http.Handler {
+		return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	},
+	"legacy": func(s *mcp.Server) http.Handler {
+		return mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return s }, nil)
+	},
+}
+
 func TestInteropWithSDKServer(t *testing.T) {
-	for _, version := range app.TestedProtocolVersions {
-		t.Run(version, func(t *testing.T) {
-			forEachMode(t, func(t *testing.T, m mode) {
-				testInterop(t, m, version)
+	for name, handler := range sdkHandlers {
+		for _, version := range app.TestedProtocolVersions {
+			t.Run(name+"/"+version, func(t *testing.T) {
+				forEachMode(t, func(t *testing.T, m mode) {
+					testInterop(t, m, version, handler)
+				})
 			})
-		})
+		}
 	}
 }
 
-func testInterop(t *testing.T, m mode, version string) {
+func testInterop(t *testing.T, m mode, version string, handler func(*mcp.Server) http.Handler) {
 	object := &jsonschema.Schema{Type: "object"}
 	server := mcp.NewServer(&mcp.Implementation{Name: "sdk-server", Version: "9.9.9"}, &mcp.ServerOptions{Instructions: "sdk instructions"})
 	cancelled := make(chan struct{})
@@ -49,8 +63,7 @@ func testInterop(t *testing.T, m mode, version string) {
 	})
 
 	getOpened := make(chan struct{}, 1)
-	sdkHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	ts := mockmcp.StartTLS(t, &sdkProxy{handler: sdkHandler, getOpened: getOpened}, mockmcp.TLSOptions{})
+	ts := mockmcp.StartTLS(t, &sdkProxy{handler: handler(server), getOpened: getOpened}, mockmcp.TLSOptions{})
 	h := startBridge(t, m, ts.URL)
 	res := h.initialize(version)
 	var init struct {

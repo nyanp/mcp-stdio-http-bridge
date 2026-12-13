@@ -68,11 +68,24 @@ func localAppData() string {
 	return "."
 }
 
+// Transport is how the bridge talks to the server.
+type Transport string
+
+const (
+	// TransportAuto tries Streamable HTTP and falls back to legacy SSE when
+	// the server refuses initialize with 404 or 405.
+	TransportAuto           Transport = "auto"
+	TransportStreamableHTTP Transport = "streamable-http"
+	// TransportSSE is the HTTP+SSE transport of MCP 2024-11-05.
+	TransportSSE Transport = "sse"
+)
+
 type Config struct {
 	serverURL         *url.URL
 	caFile            string
 	rootCAs           *x509.CertPool
 	clientMetadataURL string
+	transport         Transport
 }
 
 // ServerURL returns the validated server URL.
@@ -89,6 +102,9 @@ func (c Config) RootCAs() *x509.CertPool { return c.rootCAs }
 // ClientMetadataURL returns the validated client ID metadata document URL,
 // or "" when the config has none.
 func (c Config) ClientMetadataURL() string { return c.clientMetadataURL }
+
+// Transport returns the configured transport, TransportAuto by default.
+func (c Config) Transport() Transport { return c.transport }
 
 // Load reads and validates the JSON configuration at path. Keys must match
 // exactly, because encoding/json would otherwise accept "SERVER_URL" for
@@ -110,6 +126,7 @@ func Load(path string) (Config, error) {
 	var cfg Config
 	var serverURL string
 	var caFile *string
+	transport := TransportAuto
 	for key, raw := range fields {
 		switch key {
 		case "server_url":
@@ -133,6 +150,16 @@ func Load(path string) (Config, error) {
 				return Config{}, fmt.Errorf("%s: client_metadata_url: %w", path, err)
 			}
 			cfg.clientMetadataURL = u.String()
+		case "transport":
+			var value string
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return Config{}, fmt.Errorf("%s: transport: %w", path, err)
+			}
+			switch transport = Transport(value); transport {
+			case TransportAuto, TransportStreamableHTTP, TransportSSE:
+			default:
+				return Config{}, fmt.Errorf("%s: transport must be %q, %q, or %q", path, TransportAuto, TransportStreamableHTTP, TransportSSE)
+			}
 		default:
 			return Config{}, fmt.Errorf("%s: unknown key %q", path, key)
 		}
@@ -142,6 +169,7 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: server_url: %w", path, err)
 	}
 	cfg.serverURL = u
+	cfg.transport = transport
 	if caFile != nil {
 		cfg.caFile = *caFile
 		if !filepath.IsAbs(cfg.caFile) {
