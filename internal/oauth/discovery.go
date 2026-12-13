@@ -82,8 +82,7 @@ func fetchPRM(ctx context.Context, hc *http.Client, server *url.URL, advertised 
 }
 
 // fetchASMeta tries the RFC 8414 and OpenID Connect locations for issuer.
-// With no metadata it falls back, as mcp-remote does, to /authorize, /token,
-// and /register on the issuer's origin.
+// Unlike mcp-remote, it never guesses endpoints when none has metadata.
 func fetchASMeta(ctx context.Context, hc *http.Client, issuer string) (*oauthex.AuthServerMeta, error) {
 	u, err := url.Parse(issuer)
 	if err != nil {
@@ -108,12 +107,7 @@ func fetchASMeta(ctx context.Context, hc *http.Client, issuer string) (*oauthex.
 			return &meta, nil
 		}
 	}
-	return &oauthex.AuthServerMeta{
-		Issuer:                issuer,
-		AuthorizationEndpoint: base + "/authorize",
-		TokenEndpoint:         base + "/token",
-		RegistrationEndpoint:  base + "/register",
-	}, nil
+	return nil, fmt.Errorf("no authorization server metadata for %s", issuer)
 }
 
 // getJSON fetches rawURL into v. It reports false for a 4xx status, which

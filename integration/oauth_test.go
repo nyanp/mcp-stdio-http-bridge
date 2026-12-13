@@ -452,6 +452,7 @@ func TestOAuthRejectsUnsafeMetadata(t *testing.T) {
 		{"no S256", func(as *mockoauth.Server) {
 			as.EditMetadata(func(m map[string]any) { m["code_challenge_methods_supported"] = []string{"plain"} })
 		}, "S256"},
+		{"no metadata", func(as *mockoauth.Server) { as.EditMetadata(func(m map[string]any) { clear(m) }) }, "no authorization server metadata"},
 		{"no registration", func(as *mockoauth.Server) {
 			as.EditMetadata(func(m map[string]any) { delete(m, "registration_endpoint") })
 		}, "registration_endpoint"},

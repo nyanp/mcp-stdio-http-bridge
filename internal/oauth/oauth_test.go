@@ -306,3 +306,13 @@ func TestGetJSONAcceptsOnlyOneDocumentWithinTheLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchASMetaWithoutMetadataFails(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	for _, issuer := range []string{srv.URL, srv.URL + "/tenant"} {
+		if meta, err := fetchASMeta(t.Context(), srv.Client(), issuer); err == nil {
+			t.Errorf("fetchASMeta(%s) = %+v, want an error", issuer, meta)
+		}
+	}
+}

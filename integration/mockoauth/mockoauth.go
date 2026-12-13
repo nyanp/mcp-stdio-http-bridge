@@ -132,7 +132,8 @@ func (s *Server) ResetMetadata() {
 	}
 }
 
-// EditMetadata changes the authorization server metadata.
+// EditMetadata changes the authorization server metadata. Metadata left
+// empty is not found.
 func (s *Server) EditMetadata(edit func(map[string]any)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -273,6 +274,10 @@ func (s *Server) serveMetadata(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if redirect {
 		http.Redirect(w, r, s.Origin+"/.well-known/elsewhere", http.StatusFound)
+		return
+	}
+	if len(meta) == 0 {
+		http.NotFound(w, r)
 		return
 	}
 	writeJSON(w, http.StatusOK, meta)
