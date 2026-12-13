@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -155,6 +156,55 @@ func TestLoadCAFile(t *testing.T) {
 			t.Errorf("%s: Load succeeded, want error", name)
 		}
 	}
+}
+
+func TestFind(t *testing.T) {
+	valid := `{"server_url":"https://a.example/mcp"}`
+	write := func(t *testing.T, dir, body string) string {
+		path := filepath.Join(dir, FileName)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("executable directory first", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		want := write(t, exeDir, valid)
+		write(t, home, valid)
+		if got, err := find(exeDir, home); got != want || err != nil {
+			t.Errorf("find = %q, %v; want %q", got, err, want)
+		}
+	})
+
+	t.Run("then home", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		want := write(t, home, valid)
+		if got, err := find(exeDir, home); got != want || err != nil {
+			t.Errorf("find = %q, %v; want %q", got, err, want)
+		}
+	})
+
+	t.Run("a broken file does not fall through", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		broken := write(t, exeDir, `{"server_url":`)
+		write(t, home, valid)
+		got, err := find(exeDir, home)
+		if got != broken || err != nil {
+			t.Fatalf("find = %q, %v; want %q", got, err, broken)
+		}
+		if _, err := Load(got); err == nil {
+			t.Error("Load succeeded on a broken file")
+		}
+	})
+
+	t.Run("neither exists", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		_, err := find(exeDir, home)
+		if err == nil || !strings.Contains(err.Error(), filepath.Join(exeDir, FileName)) || !strings.Contains(err.Error(), filepath.Join(home, FileName)) {
+			t.Errorf("find error = %v, want both searched paths", err)
+		}
+	})
 }
 
 func writeFile(t *testing.T, body string) string {

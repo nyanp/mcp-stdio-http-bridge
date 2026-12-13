@@ -49,7 +49,7 @@ func Run(ctx context.Context, args []string, std IO) int {
 	fs := flag.NewFlagSet("mcp-bridge", flag.ContinueOnError)
 	fs.SetOutput(std.Stderr)
 	showVersion := fs.Bool("version", false, "print version information and exit")
-	configPath := fs.String("config", "", "path to config.json (default: per-user, then machine-wide location)")
+	configPath := fs.String("config", "", "path to the config file (default: "+config.FileName+" next to the executable, then in the home directory)")
 	logPath := fs.String("log-file", "", "path to the log file (default: "+config.DefaultLogPath()+")")
 	debugLog := fs.Bool("debug", false, "log the method and ID of every relayed message")
 	if err := fs.Parse(args); err != nil {
@@ -81,7 +81,11 @@ func Run(ctx context.Context, args []string, std IO) int {
 
 func serve(ctx context.Context, configPath string, std IO, log *slog.Logger) error {
 	if configPath == "" {
-		configPath = config.DefaultPath()
+		path, err := config.DefaultPath()
+		if err != nil {
+			return fmt.Errorf("load config: %w", err)
+		}
+		configPath = path
 	}
 	cfg, err := config.Load(configPath)
 	if err != nil {

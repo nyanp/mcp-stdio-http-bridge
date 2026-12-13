@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,19 +17,39 @@ import (
 	"strings"
 )
 
+// FileName is the name of the config file.
+const FileName = "mcp-bridge-config.json"
+
 var appDir = filepath.Join("ExampleCo", "McpBridge")
 
-// DefaultPath returns the per-user config path if that file exists, and the
-// machine-wide path otherwise.
-func DefaultPath() string {
-	user := filepath.Join(localAppData(), appDir, "config.json")
-	if _, err := os.Stat(user); err == nil {
-		return user
+// DefaultPath returns the config file to read when no path is given: FileName
+// in the executable's directory if it exists, and otherwise FileName in the
+// user's home directory. A file that exists but cannot be read still wins, so
+// Load reports it instead of the bridge reading another file.
+func DefaultPath() (string, error) {
+	var exeDir string
+	if exe, err := os.Executable(); err == nil {
+		if exe, err = filepath.EvalSymlinks(exe); err == nil {
+			exeDir = filepath.Dir(exe)
+		}
 	}
-	if pd := os.Getenv("ProgramData"); pd != "" {
-		return filepath.Join(pd, appDir, "config.json")
+	home, _ := os.UserHomeDir()
+	return find(exeDir, home)
+}
+
+func find(exeDir, home string) (string, error) {
+	var searched []string
+	for _, dir := range []string{exeDir, home} {
+		if dir == "" {
+			continue
+		}
+		path := filepath.Join(dir, FileName)
+		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+			return path, nil
+		}
+		searched = append(searched, path)
 	}
-	return user
+	return "", fmt.Errorf("no config file: searched %s", strings.Join(searched, " and "))
 }
 
 // DefaultLogPath returns the per-user log file path.

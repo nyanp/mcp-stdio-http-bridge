@@ -1,9 +1,13 @@
 package integration
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -14,6 +18,7 @@ import (
 
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/app"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/config"
 )
 
 func TestInitializePassesRemoteResultThrough(t *testing.T) {
@@ -395,6 +400,65 @@ func TestInvalidConfigExitsWithoutStdout(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestConfigLookup(t *testing.T) {
+	requireBinary(t)
+	exeDir, home := t.TempDir(), t.TempDir()
+	exe := filepath.Join(exeDir, filepath.Base(bridgeBin))
+	bin, err := os.ReadFile(bridgeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig := func(path, serverURL string) string {
+		if err := os.WriteFile(path, mustJSON(map[string]string{"server_url": serverURL}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	writeConfig(filepath.Join(exeDir, config.FileName), "https://127.0.0.1:1/exe-dir")
+	writeConfig(filepath.Join(home, config.FileName), "https://127.0.0.1:1/home")
+	flagConfig := writeConfig(filepath.Join(t.TempDir(), "flag.json"), "https://127.0.0.1:1/flag")
+
+	run := func(exe, home string, args ...string) (logs, stderr string, err error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), hangTimeout)
+		defer cancel()
+		logFile := filepath.Join(t.TempDir(), "bridge.log")
+		cmd := exec.CommandContext(ctx, exe, append([]string{"--log-file", logFile}, args...)...)
+		cmd.Env = append(os.Environ(), "HOME="+home, "USERPROFILE="+home, "HTTPS_PROXY=", "https_proxy=")
+		var errOut bytes.Buffer
+		cmd.Stderr = &errOut
+		err = cmd.Run()
+		data, _ := os.ReadFile(logFile)
+		return string(data), errOut.String(), err
+	}
+
+	for _, c := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"next to the executable", nil, "server_url=https://127.0.0.1:1/exe-dir"},
+		{"--config overrides", []string{"--config", flagConfig}, "server_url=https://127.0.0.1:1/flag"},
+	} {
+		logs, stderr, err := run(exe, home, c.args...)
+		if err != nil || !strings.Contains(logs, c.want) {
+			t.Errorf("%s: err %v, want log %q\nstderr:\n%s\nlog:\n%s", c.name, err, c.want, stderr, logs)
+		}
+	}
+
+	emptyHome := t.TempDir()
+	_, stderr, err := run(bridgeBin, emptyHome)
+	binDir, _ := filepath.EvalSymlinks(filepath.Dir(bridgeBin))
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 ||
+		!strings.Contains(stderr, filepath.Join(binDir, config.FileName)) || !strings.Contains(stderr, filepath.Join(emptyHome, config.FileName)) {
+		t.Errorf("no config: err %v, stderr %q; want exit 1 naming both searched paths", err, stderr)
 	}
 }
 
