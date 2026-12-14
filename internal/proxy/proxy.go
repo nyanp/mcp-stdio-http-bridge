@@ -81,8 +81,12 @@ func resolve(target *url.URL, log *slog.Logger, win winHTTP) Route {
 	}
 	if s.AutoDetect || s.AutoConfigURL != "" {
 		list, err := win.autoProxy(target.String(), s.AutoDetect, s.AutoConfigURL)
+		var u *url.URL
 		if err == nil {
-			return fromList(list, sourceWindowsAuto, log)
+			u, err = httpsProxy(list)
+		}
+		if err == nil {
+			return Route{URL: u, Source: sourceWindowsAuto}
 		}
 		log.Info("Windows automatic proxy configuration failed", "auto_detect", s.AutoDetect, "pac", s.AutoConfigURL != "", "err", err)
 	}
@@ -92,16 +96,12 @@ func resolve(target *url.URL, log *slog.Logger, win winHTTP) Route {
 	case bypassed(s.Bypass, target):
 		return Route{Source: sourceWindowsStatic}
 	}
-	return fromList(s.Proxy, sourceWindowsStatic, log)
-}
-
-func fromList(list, source string, log *slog.Logger) Route {
-	u, err := httpsProxy(list)
+	u, err := httpsProxy(s.Proxy)
 	if err != nil {
-		log.Info("ignoring an invalid Windows proxy setting; connecting directly", "source", source, "err", err)
+		log.Info("ignoring an invalid Windows proxy setting; connecting directly", "err", err)
 		return Route{Source: sourceDirect}
 	}
-	return Route{URL: u, Source: source}
+	return Route{URL: u, Source: sourceWindowsStatic}
 }
 
 var errInvalidProxy = errors.New("invalid proxy address")

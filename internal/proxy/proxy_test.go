@@ -85,6 +85,8 @@ func TestWindowsRoute(t *testing.T) {
 		{"auto wins over static", "", fakeWinHTTP{settings: winSettings{AutoDetect: true, Proxy: "p:1"}, auto: "pac.corp:8080"}, "windows-auto", "http://pac.corp:8080"},
 		{"auto failure falls back to static", "", fakeWinHTTP{settings: winSettings{AutoDetect: true, Proxy: "p:1"}, autoErr: errFailed}, "windows-static", "http://p:1"},
 		{"auto failure without static", "", fakeWinHTTP{settings: winSettings{AutoConfigURL: "http://wpad/proxy.pac"}, autoErr: errFailed}, "direct", ""},
+		{"invalid auto result falls back to static", "", fakeWinHTTP{settings: winSettings{AutoDetect: true, Proxy: "p:1"}, auto: "broken.corp:invalid"}, "windows-static", "http://p:1"},
+		{"invalid auto result without static", "", fakeWinHTTP{settings: winSettings{AutoDetect: true}, auto: "http://user:secret@pac.corp:8080"}, "direct", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
