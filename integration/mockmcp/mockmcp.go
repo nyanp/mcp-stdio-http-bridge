@@ -1,5 +1,6 @@
-// Package mockmcp is a scripted Streamable HTTP MCP server for tests. Each
-// test registers a handler per JSON-RPC method, and the server reports every
+// Package mockmcp is a scripted MCP server for tests. It speaks Streamable
+// HTTP, or the legacy HTTP+SSE transport of protocol 2024-11-05. Each test
+// registers a handler per JSON-RPC method, and the server reports every
 // message it receives on channels so tests synchronize without sleeping.
 package mockmcp
 
@@ -29,6 +30,13 @@ import (
 
 // SessionID is the session ID the default initialize handler assigns.
 const SessionID = "session-1"
+
+// LegacyEndpoint is the endpoint event a legacy server sends by default.
+const LegacyEndpoint = "/mcp/messages?sessionId=" + SessionID
+
+// LegacyCookie is the cookie a legacy server sets on its event stream and
+// requires on every POST, as a load balancer that pins sessions does.
+const LegacyCookie = "lb=node-1"
 
 // Header is the MCP state of one HTTP request the server received.
 type Header struct {
@@ -104,19 +112,24 @@ type Server struct {
 
 	// Received gets every JSON-RPC message the server receives by POST.
 	Received chan jsonrpc.Message
-	// Streams gets each standalone GET stream when it opens.
+	// Streams gets each standalone GET stream, or each legacy event stream,
+	// when it opens.
 	Streams chan *Stream
 	// Deleted gets the session ID of each DELETE.
 	Deleted chan string
 
 	done chan struct{}
 
-	mu        sync.Mutex
-	front     http.Handler
-	handlers  map[string]Handler
-	headers   []Header
-	expired   bool
-	getStatus int
+	mu         sync.Mutex
+	front      http.Handler
+	handlers   map[string]Handler
+	headers    []Header
+	expired    bool
+	getStatus  int
+	legacy     bool
+	endpoint   string
+	postStatus int
+	session    *Stream
 }
 
 type Handler func(*Exchange)
@@ -125,12 +138,30 @@ type Handler func(*Exchange)
 // initialize handler returns InitializeResult(version) for the client's
 // version and assigns SessionID. Unknown methods get JSON-RPC error -32601.
 func New(t testing.TB) *Server {
+	return start(t, false)
+}
+
+// NewLegacy starts a server that speaks only the HTTP+SSE transport of
+// protocol 2024-11-05 at the same URL. A GET opens the event stream, which
+// first sends LegacyEndpoint, and replies to POSTs arrive on that stream.
+// A POST to the URL itself gets 405. The default initialize handler answers
+// protocol version 2024-11-05 whatever the client asks for.
+func NewLegacy(t testing.TB) *Server {
+	s := start(t, true)
+	s.Handle("initialize", func(e *Exchange) { e.Reply(InitializeResult("2024-11-05")) })
+	return s
+}
+
+func start(t testing.TB, legacy bool) *Server {
 	s := &Server{
-		Received: make(chan jsonrpc.Message, 256),
-		Streams:  make(chan *Stream, 8),
-		Deleted:  make(chan string, 8),
-		done:     make(chan struct{}),
-		handlers: map[string]Handler{},
+		legacy:     legacy,
+		endpoint:   LegacyEndpoint,
+		postStatus: http.StatusMethodNotAllowed,
+		Received:   make(chan jsonrpc.Message, 256),
+		Streams:    make(chan *Stream, 8),
+		Deleted:    make(chan string, 8),
+		done:       make(chan struct{}),
+		handlers:   map[string]Handler{},
 	}
 	s.Handle("initialize", func(e *Exchange) {
 		var p struct {
@@ -184,7 +215,8 @@ func (s *Server) Handle(method string, h Handler) {
 }
 
 // Expire makes the server answer 404 to every request that carries a
-// session ID, as a server does after its session ends.
+// session ID, as a server does after its session ends. A legacy server
+// answers 404 to every POST to its endpoint.
 func (s *Server) Expire() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -197,6 +229,21 @@ func (s *Server) SetGETStatus(status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.getStatus = status
+}
+
+// SetEndpoint makes a legacy server send data in its endpoint event. Empty
+// data sends no endpoint event.
+func (s *Server) SetEndpoint(data string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.endpoint = data
+}
+
+// SetPOSTStatus makes a legacy server answer a POST to its URL with status.
+func (s *Server) SetPOSTStatus(status int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.postStatus = status
 }
 
 func (s *Server) Headers() []Header {
@@ -218,8 +265,13 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	})
 	expired := s.expired && r.Header.Get("Mcp-Session-Id") != ""
 	getStatus := s.getStatus
+	legacy := s.legacy
 	s.mu.Unlock()
 
+	if legacy {
+		s.serveLegacy(w, r, getStatus)
+		return
+	}
 	if expired {
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
@@ -232,13 +284,9 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, http.StatusText(getStatus), getStatus)
 			return
 		}
-		st := openStream(w)
+		st := openStream(w, r)
 		s.Streams <- st
-		select {
-		case <-r.Context().Done():
-		case <-s.done:
-		}
-		st.finish()
+		st.serve(s.done)
 	case http.MethodDelete:
 		s.Deleted <- r.Header.Get("Mcp-Session-Id")
 		w.WriteHeader(http.StatusNoContent)
@@ -264,27 +312,99 @@ func (s *Server) servePOST(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	s.dispatch(&Exchange{Request: req, w: w, r: r, ctx: r.Context(), server: s})
+}
+
+func (s *Server) dispatch(e *Exchange) {
 	s.mu.Lock()
-	h, ok := s.handlers[req.Method]
+	h, ok := s.handlers[e.Request.Method]
 	s.mu.Unlock()
-	e := &Exchange{Request: req, w: w, r: r, server: s}
 	if !ok {
-		e.Fail(jsonrpc.CodeMethodNotFound, "method not found: "+req.Method)
+		e.Fail(jsonrpc.CodeMethodNotFound, "method not found: "+e.Request.Method)
 		return
 	}
 	h(e)
 }
 
-// Exchange is one JSON-RPC call and its HTTP response.
+func (s *Server) serveLegacy(w http.ResponseWriter, r *http.Request, getStatus int) {
+	s.mu.Lock()
+	endpoint, postStatus, expired, session := s.endpoint, s.postStatus, s.expired, s.session
+	s.mu.Unlock()
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/mcp":
+		if getStatus != 0 {
+			http.Error(w, http.StatusText(getStatus), getStatus)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "lb", Value: "node-1"})
+		st := openStream(w, r)
+		s.mu.Lock()
+		s.session = st
+		s.mu.Unlock()
+		if endpoint != "" {
+			st.SendRaw("event: endpoint\ndata: " + endpoint + "\n\n")
+		}
+		s.Streams <- st
+		st.serve(s.done)
+	case r.Method == http.MethodPost && r.URL.Path == "/mcp":
+		http.Error(w, http.StatusText(postStatus), postStatus)
+	case r.Method == http.MethodPost && r.URL.Path == "/mcp/messages":
+		if c, err := r.Cookie("lb"); err != nil || c.String() != LegacyCookie {
+			http.Error(w, "no session cookie", http.StatusBadRequest)
+			return
+		}
+		if expired || session == nil || r.URL.Query().Get("sessionId") != SessionID {
+			http.Error(w, "session not found", http.StatusNotFound)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		msg, err := jsonrpc.DecodeMessage(body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.Received <- msg
+		req, ok := msg.(*jsonrpc.Request)
+		if !ok || !req.IsCall() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		e := &Exchange{Request: req, w: w, r: r, ctx: session.ctx, server: s, legacy: session}
+		s.dispatch(e)
+		e.accept()
+	default:
+		http.Error(w, "not found", http.StatusNotFound)
+	}
+}
+
+// Exchange is one JSON-RPC call and its HTTP response. On a legacy server,
+// replies go to the event stream, and the POST gets 202 Accepted when the
+// first reply is sent or the handler returns.
 type Exchange struct {
 	Request *jsonrpc.Request
 	w       http.ResponseWriter
 	r       *http.Request
+	ctx     context.Context
 	server  *Server
+	legacy  *Stream
+	wrote   bool
 }
 
-// Context ends when the client disconnects.
-func (e *Exchange) Context() context.Context { return e.r.Context() }
+// Context ends when the client disconnects. On a legacy server it ends when
+// the event stream closes.
+func (e *Exchange) Context() context.Context { return e.ctx }
+
+func (e *Exchange) accept() {
+	if !e.wrote {
+		e.wrote = true
+		e.w.WriteHeader(http.StatusAccepted)
+		e.w.(http.Flusher).Flush()
+	}
+}
 
 // SetHeader sets a response header. Call it before any reply.
 func (e *Exchange) SetHeader(key, value string) { e.w.Header().Set(key, value) }
@@ -300,13 +420,22 @@ func (e *Exchange) Fail(code int64, message string) {
 }
 
 func (e *Exchange) HTTPError(status int, contentType, body string) {
+	e.wrote = true
 	e.w.Header().Set("Content-Type", contentType)
 	e.w.WriteHeader(status)
 	io.WriteString(e.w, body)
 }
 
-// Stream switches the response to SSE.
-func (e *Exchange) Stream() *Stream { return openStream(e.w) }
+// Stream switches the response to SSE. On a legacy server it returns the
+// event stream.
+func (e *Exchange) Stream() *Stream {
+	if e.legacy != nil {
+		e.accept()
+		return e.legacy
+	}
+	e.wrote = true
+	return openStream(e.w, e.r)
+}
 
 // Wait blocks until ch is ready, the client disconnects, or the test ends.
 // It reports whether ch was ready.
@@ -314,7 +443,7 @@ func (e *Exchange) Wait(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
 		return true
-	case <-e.r.Context().Done():
+	case <-e.ctx.Done():
 	case <-e.server.done:
 	}
 	return false
@@ -325,6 +454,12 @@ func (e *Exchange) ReplyOn(st *Stream, result any) {
 }
 
 func (e *Exchange) writeJSON(status int, msg jsonrpc.Message) {
+	if e.legacy != nil {
+		e.accept()
+		e.legacy.Send(msg)
+		return
+	}
+	e.wrote = true
 	data, err := jsonrpc.EncodeMessage(msg)
 	if err != nil {
 		panic(err)
@@ -336,24 +471,37 @@ func (e *Exchange) writeJSON(status int, msg jsonrpc.Message) {
 
 // Stream is an SSE response.
 type Stream struct {
+	ctx      context.Context
+	drop     chan struct{}
+	dropOnce sync.Once
+
 	mu       sync.Mutex
 	w        http.ResponseWriter
 	finished bool
 }
 
-// finish stops writes, so none races with the end of the handler.
-func (st *Stream) finish() {
+func openStream(w http.ResponseWriter, r *http.Request) *Stream {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	w.(http.Flusher).Flush()
+	return &Stream{ctx: r.Context(), drop: make(chan struct{}), w: w}
+}
+
+// serve marks the stream finished before the handler returns, because
+// net/http forbids writes to a ResponseWriter after that.
+func (st *Stream) serve(done <-chan struct{}) {
+	select {
+	case <-st.ctx.Done():
+	case <-done:
+	case <-st.drop:
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.finished = true
 }
 
-func openStream(w http.ResponseWriter) *Stream {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.WriteHeader(http.StatusOK)
-	w.(http.Flusher).Flush()
-	return &Stream{w: w}
-}
+// Drop ends a GET stream from the server side.
+func (st *Stream) Drop() { st.dropOnce.Do(func() { close(st.drop) }) }
 
 // Send writes msg as one SSE message event.
 func (st *Stream) Send(msg jsonrpc.Message) {

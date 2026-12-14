@@ -120,6 +120,30 @@ func forEachMode(t *testing.T, f func(t *testing.T, m mode)) {
 	}
 }
 
+type transport struct {
+	name      string
+	config    string
+	newServer func(testing.TB) *mockmcp.Server
+}
+
+var (
+	streamableViaAuto = transport{"streamable", "", mockmcp.New}
+	legacySSE         = transport{"legacy", "sse", mockmcp.NewLegacy}
+)
+
+func forEachTransport(t *testing.T, f func(t *testing.T, m mode, tr transport)) {
+	for _, tr := range []transport{streamableViaAuto, legacySSE} {
+		t.Run(tr.name, func(t *testing.T) {
+			forEachMode(t, func(t *testing.T, m mode) { f(t, m, tr) })
+		})
+	}
+}
+
+func (tr transport) start(t *testing.T, m mode, srv *mockmcp.Server) *host {
+	t.Helper()
+	return startBridge(t, m, srv.URL, tr.config)
+}
+
 type process struct {
 	stdin  io.WriteCloser
 	stdout io.Reader
@@ -141,10 +165,18 @@ func startBinary(t *testing.T, dir string, args, env []string) *process {
 	if p.stdin, err = cmd.StdinPipe(); err != nil {
 		t.Fatal(err)
 	}
-	if p.stdout, err = cmd.StdoutPipe(); err != nil {
+	// cmd.StdoutPipe would be closed by Wait when the bridge exits, losing
+	// output the test has not read yet.
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
+	t.Cleanup(func() { stdoutR.Close() })
+	p.stdout = stdoutR
+	cmd.Stdout = stdoutW
+	err = cmd.Start()
+	stdoutW.Close()
+	if err != nil {
 		t.Fatal(err)
 	}
 	go func() {
@@ -193,10 +225,18 @@ type host struct {
 	exitCode  *int
 }
 
-func startBridge(t *testing.T, m mode, serverURL string) *host {
+func startBridge(t *testing.T, m mode, serverURL string, transport ...string) *host {
 	t.Helper()
 	dir := t.TempDir()
+	return startWithArgs(t, m, dir, "--config", writeConfig(t, m, dir, serverURL, transport...))
+}
+
+func writeConfig(t *testing.T, m mode, dir, serverURL string, transport ...string) string {
+	t.Helper()
 	cfg := map[string]string{"server_url": serverURL}
+	if len(transport) > 0 && transport[0] != "" {
+		cfg["transport"] = transport[0]
+	}
 	if m.caFile {
 		if err := os.WriteFile(filepath.Join(dir, "ca.pem"), mockmcp.CAPEM(), 0o600); err != nil {
 			t.Fatal(err)
@@ -207,7 +247,7 @@ func startBridge(t *testing.T, m mode, serverURL string) *host {
 	if err := os.WriteFile(path, mustJSON(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return startWithArgs(t, m, dir, "--config", path)
+	return path
 }
 
 func startWithArgs(t *testing.T, m mode, dir string, args ...string) *host {

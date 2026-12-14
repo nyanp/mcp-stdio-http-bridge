@@ -112,7 +112,7 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	if err != nil {
 		return err
 	}
-	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile())
+	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile(), "transport", cfg.Transport())
 
 	route := proxy.Resolve(cfg.ServerURL(), log)
 	client := bridge.NewHTTPClient(route.URL, cfg.RootCAs())
@@ -132,7 +132,16 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	if err != nil {
 		return err
 	}
-	remote := bridge.NewRemote(cfg.ServerURL().String(), oauth.NewClient(client, session), log)
+	authed := oauth.NewClient(client, session)
+	var remote mcp.Connection
+	switch cfg.Transport() {
+	case config.TransportStreamableHTTP:
+		remote = bridge.NewRemote(cfg.ServerURL().String(), authed, log)
+	case config.TransportSSE:
+		remote = bridge.NewLegacySSE(cfg.ServerURL(), authed, log)
+	default:
+		remote = bridge.NewAuto(cfg.ServerURL(), authed, log)
+	}
 	err = bridge.Relay(ctx, local, remote, log)
 	if cause := context.Cause(ctx); errors.Is(cause, oauth.ErrSecurity) {
 		return cause

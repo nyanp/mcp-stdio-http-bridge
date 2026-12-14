@@ -1,0 +1,132 @@
+package bridge
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"io"
+	"log/slog"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+
+	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
+)
+
+func TestLegacySSEEndpointTimeout(t *testing.T) {
+	srv := mockmcp.NewLegacy(t)
+	srv.SetEndpoint("")
+	u, _ := url.Parse(srv.URL)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(mockmcp.CAPEM())
+	s := newLegacySSE(u, NewHTTPClient(nil, pool), slog.New(slog.NewTextHandler(io.Discard, nil)), 50*time.Millisecond)
+	defer s.Close()
+
+	id, _ := jsonrpc.MakeID(float64(0))
+	if err := s.Write(context.Background(), &jsonrpc.Request{ID: id, Method: "initialize"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	msg, err := s.Read(ctx)
+	res, ok := msg.(*jsonrpc.Response)
+	if err != nil || !ok || res.ID != id || res.Error == nil || !strings.Contains(res.Error.Error(), "no SSE endpoint event") {
+		t.Fatalf("Read = %v, %v, want an endpoint timeout error for initialize", msg, err)
+	}
+	if _, err := s.Read(ctx); err == nil || !strings.Contains(err.Error(), "no SSE endpoint event") {
+		t.Errorf("second Read error = %v, want the endpoint timeout", err)
+	}
+}
+
+func TestLegacySSEEndpointOrigin(t *testing.T) {
+	base, _ := url.Parse("https://i.example/mcp")
+	s := &LegacySSE{url: base}
+	for endpoint, ok := range map[string]bool{
+		"/messages?sessionId=1":           true,
+		"https://I.EXAMPLE:443/messages":  true,
+		"https://İ.example/messages":      false,
+		"https://i.example:8443/messages": false,
+		"http://i.example/messages":       false,
+		"//other.example/messages":        false,
+		"https://user@i.example/messages": false,
+		"%zz":                             false,
+	} {
+		_, err := s.resolveEndpoint(endpoint)
+		if ok != (err == nil) || err != nil && !errors.Is(err, ErrUntrustedEndpoint) {
+			t.Errorf("resolveEndpoint(%q) = %v, want ok=%v", endpoint, err, ok)
+		}
+	}
+}
+
+func TestReadSSEAcceptsMessageAtTheCap(t *testing.T) {
+	payload := strings.Repeat("x", MaxMessageBytes)
+	var got int
+	err := readSSE(strings.NewReader("data: "+payload+"\n\n"), func(_ string, data []byte) error {
+		got = len(data)
+		return nil
+	})
+	if got != MaxMessageBytes || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("delivered %d bytes, err %v; want %d bytes and the end of the stream", got, err, MaxMessageBytes)
+	}
+}
+
+func TestLegacySSEFailureAnswersEveryPendingRequest(t *testing.T) {
+	const n = 100
+	srv := mockmcp.NewLegacy(t)
+	started := make(chan struct{}, n)
+	srv.Handle("tools/call", func(e *mockmcp.Exchange) {
+		e.Stream()
+		started <- struct{}{}
+		e.Wait(nil)
+	})
+	u, _ := url.Parse(srv.URL)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(mockmcp.CAPEM())
+	s := NewLegacySSE(u, NewHTTPClient(nil, pool), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for i := range n {
+		id, _ := jsonrpc.MakeID(float64(i))
+		if err := s.Write(ctx, &jsonrpc.Request{ID: id, Method: "tools/call"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stream *mockmcp.Stream
+	select {
+	case stream = <-srv.Streams:
+	case <-ctx.Done():
+		t.Fatal("no event stream")
+	}
+	for range n {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("calls did not start")
+		}
+	}
+	stream.Drop()
+	answered := 0
+	for {
+		msg, err := s.Read(ctx)
+		if err != nil {
+			if answered != n || !strings.Contains(err.Error(), "SSE stream ended") {
+				t.Errorf("Read ended with %v after %d of %d error responses", err, answered, n)
+			}
+			return
+		}
+		if res, ok := msg.(*jsonrpc.Response); !ok || res.Error == nil {
+			t.Fatalf("Read = %v, want an error response", msg)
+		}
+		answered++
+		if answered == 1 {
+			if err := s.Write(ctx, &jsonrpc.Request{Method: "notifications/roots/list_changed"}); err != nil {
+				t.Fatalf("Write after the failure started = %v, want nil", err)
+			}
+		}
+	}
+}

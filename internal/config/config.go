@@ -97,11 +97,24 @@ func makeUserDir(dir string) error {
 	return restrictToUser(dir)
 }
 
+// Transport is how the bridge talks to the server.
+type Transport string
+
+const (
+	// TransportAuto tries Streamable HTTP and falls back to legacy SSE when
+	// the server answers initialize with a 4xx other than 401 or 403.
+	TransportAuto           Transport = "auto"
+	TransportStreamableHTTP Transport = "streamable-http"
+	// TransportSSE is the HTTP+SSE transport of MCP 2024-11-05.
+	TransportSSE Transport = "sse"
+)
+
 type Config struct {
 	serverURL         *url.URL
 	caFile            string
 	rootCAs           *x509.CertPool
 	clientMetadataURL string
+	transport         Transport
 }
 
 // ServerURL returns the validated server URL.
@@ -119,6 +132,9 @@ func (c Config) RootCAs() *x509.CertPool { return c.rootCAs }
 // or "" when the config has none.
 func (c Config) ClientMetadataURL() string { return c.clientMetadataURL }
 
+// Transport returns the configured transport, TransportAuto by default.
+func (c Config) Transport() Transport { return c.transport }
+
 // Load reads and validates the JSON configuration at path. Keys must match
 // exactly, because encoding/json would otherwise accept "SERVER_URL" for
 // "server_url". Unknown keys, trailing data, and invalid server URLs are
@@ -128,17 +144,14 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	var fields map[string]json.RawMessage
-	if err := dec.Decode(&fields); err != nil {
+	fields, err := decodeObject(data)
+	if err != nil {
 		return Config{}, fmt.Errorf("%s: %w", path, err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return Config{}, fmt.Errorf("%s: trailing data after JSON object", path)
 	}
 	var cfg Config
 	var serverURL string
 	var caFile *string
+	transport := TransportAuto
 	for key, raw := range fields {
 		switch key {
 		case "server_url":
@@ -162,6 +175,16 @@ func Load(path string) (Config, error) {
 				return Config{}, fmt.Errorf("%s: client_metadata_url: %w", path, err)
 			}
 			cfg.clientMetadataURL = u.String()
+		case "transport":
+			var value string
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return Config{}, fmt.Errorf("%s: transport: %w", path, err)
+			}
+			switch transport = Transport(value); transport {
+			case TransportAuto, TransportStreamableHTTP, TransportSSE:
+			default:
+				return Config{}, fmt.Errorf("%s: transport must be %q, %q, or %q", path, TransportAuto, TransportStreamableHTTP, TransportSSE)
+			}
 		default:
 			return Config{}, fmt.Errorf("%s: unknown key %q", path, key)
 		}
@@ -171,6 +194,7 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: server_url: %w", path, err)
 	}
 	cfg.serverURL = u
+	cfg.transport = transport
 	if caFile != nil {
 		cfg.caFile = *caFile
 		if !filepath.IsAbs(cfg.caFile) {
@@ -181,6 +205,38 @@ func Load(path string) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// decodeObject walks tokens because encoding/json silently keeps the last of
+// repeated keys.
+func decodeObject(data []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	fields := map[string]json.RawMessage{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key := tok.(string)
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, err
+		}
+		if _, dup := fields[key]; dup {
+			return nil, fmt.Errorf("duplicate key %q", key)
+		}
+		fields[key] = raw
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing data after JSON object")
+	}
+	return fields, nil
 }
 
 var pemBegin = []byte("-----BEGIN ")

@@ -64,17 +64,35 @@ func TestLoad(t *testing.T) {
 	if got := cfg.ServerURL().String(); got != "https://customer.example.com/mcp" {
 		t.Errorf("ServerURL = %q", got)
 	}
+	if cfg.Transport() != TransportAuto {
+		t.Errorf("default Transport = %q, want auto", cfg.Transport())
+	}
+	for _, tr := range []Transport{TransportAuto, TransportStreamableHTTP, TransportSSE} {
+		cfg, err := Load(writeFile(t, `{"server_url":"https://a.example/mcp","transport":"`+string(tr)+`"}`))
+		if err != nil || cfg.Transport() != tr {
+			t.Errorf("transport %q: Load = %q, %v", tr, cfg.Transport(), err)
+		}
+	}
 	for name, body := range map[string]string{
-		"unknown field": `{"server_url":"https://a.example/mcp","extra":1}`,
-		"trailing data": `{"server_url":"https://a.example/mcp"}{}`,
-		"http url":      `{"server_url":"http://a.example/mcp"}`,
-		"missing url":   `{}`,
-		"not json":      `server_url=https://a.example`,
-		"case variant":  `{"server_url":"https://a.example/mcp","SERVER_URL":"https://b.example/mcp"}`,
-		"upper key":     `{"SERVER_URL":"https://a.example/mcp"}`,
-		"trailing ]":    `{"server_url":"https://a.example/mcp"}]`,
-		"array":         `["https://a.example/mcp"]`,
-		"null url":      `{"server_url":null}`,
+		"transport unknown":          `{"server_url":"https://a.example/mcp","transport":"http"}`,
+		"transport case":             `{"server_url":"https://a.example/mcp","transport":"SSE"}`,
+		"transport empty":            `{"server_url":"https://a.example/mcp","transport":""}`,
+		"transport null":             `{"server_url":"https://a.example/mcp","transport":null}`,
+		"transport number":           `{"server_url":"https://a.example/mcp","transport":1}`,
+		"transport key case":         `{"server_url":"https://a.example/mcp","Transport":"sse"}`,
+		"transport twice, bad first": `{"server_url":"https://a.example/mcp","transport":42,"transport":"sse"}`,
+		"server_url twice":           `{"server_url":"https://a.example/mcp","server_url":"https://b.example/mcp"}`,
+		"transport twice":            `{"server_url":"https://a.example/mcp","transport":"sse","transport":"bogus"}`,
+		"unknown field":              `{"server_url":"https://a.example/mcp","extra":1}`,
+		"trailing data":              `{"server_url":"https://a.example/mcp"}{}`,
+		"http url":                   `{"server_url":"http://a.example/mcp"}`,
+		"missing url":                `{}`,
+		"not json":                   `server_url=https://a.example`,
+		"case variant":               `{"server_url":"https://a.example/mcp","SERVER_URL":"https://b.example/mcp"}`,
+		"upper key":                  `{"SERVER_URL":"https://a.example/mcp"}`,
+		"trailing ]":                 `{"server_url":"https://a.example/mcp"}]`,
+		"array":                      `["https://a.example/mcp"]`,
+		"null url":                   `{"server_url":null}`,
 	} {
 		if _, err := Load(writeFile(t, body)); err == nil {
 			t.Errorf("%s: Load succeeded, want error", name)

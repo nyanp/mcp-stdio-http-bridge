@@ -67,9 +67,13 @@ type Remote struct {
 	failed    chan struct{}
 	failErr   error
 	closeOnce sync.Once
+
+	initStatus func(status int) (keep bool)
 }
 
 var _ mcp.Connection = (*Remote)(nil)
+
+const noResponse = 0
 
 // NewHTTPClient returns the client the bridge uses for the remote server. It
 // connects through proxyURL, or directly when proxyURL is nil. It trusts
@@ -213,7 +217,7 @@ func (r *Remote) Close() error {
 		r.closed = true
 		r.mu.Unlock()
 		close(r.closing)
-		r.waitUnaccepted()
+		waitGrace(&r.unaccepted, r.cancel, r.log)
 		if id := r.session(); id != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			req, err := http.NewRequestWithContext(ctx, http.MethodDelete, r.url, nil)
@@ -237,17 +241,17 @@ func (r *Remote) Close() error {
 	return nil
 }
 
-func (r *Remote) waitUnaccepted() {
+func waitGrace(unaccepted *sync.WaitGroup, cancel context.CancelFunc, log *slog.Logger) {
 	done := make(chan struct{})
 	go func() {
-		r.unaccepted.Wait()
+		unaccepted.Wait()
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(closeGrace):
-		r.log.Warn("notifications or responses were not delivered before shutdown")
-		r.cancel()
+		log.Warn("notifications or responses were not delivered before shutdown")
+		cancel()
 		<-done
 	}
 }
@@ -293,10 +297,7 @@ func (r *Remote) post(msg jsonrpc.Message, call *jsonrpc.Request, accepted func(
 	}
 	r.log.Warn("remote request failed", "msg", describe(msg), "err", err, classAttr(err))
 	if call != nil {
-		r.deliver(&jsonrpc.Response{ID: call.ID, Error: &jsonrpc.Error{
-			Code:    jsonrpc.CodeInternalError,
-			Message: "mcp-bridge: remote request failed: " + err.Error(),
-		}})
+		r.deliver(errorResponse(call.ID, err))
 	}
 	if fatal(err) {
 		r.fail(err)
@@ -322,9 +323,15 @@ func (r *Remote) doPost(msg jsonrpc.Message, call *jsonrpc.Request, accepted fun
 	isInit := call != nil && call.Method == "initialize"
 	resp, err := r.client.Do(req)
 	if err != nil {
+		if isInit && r.initStatus != nil {
+			r.initStatus(noResponse)
+		}
 		return err
 	}
 	defer resp.Body.Close()
+	if isInit && r.initStatus != nil && !r.initStatus(resp.StatusCode) {
+		return nil
+	}
 	if isInit && resp.StatusCode/100 == 2 {
 		if id := resp.Header.Get(headerSessionID); id != "" {
 			r.mu.Lock()
@@ -478,19 +485,23 @@ func readBody(resp *http.Response, onMsg func(jsonrpc.Message) error) error {
 		}
 		return decode(bytes.TrimSpace(data))
 	case "text/event-stream":
-		return readSSE(resp.Body, decode)
+		return readSSE(resp.Body, func(event string, data []byte) error {
+			if event != "message" {
+				return nil
+			}
+			return decode(data)
+		})
 	default:
 		return fmt.Errorf("unsupported content type %q", mediaType)
 	}
 }
 
-// readSSE calls onData with the data of each "message" event in body. It
-// follows the WHATWG event stream format: lines end in CRLF, LF, or CR, and a
-// leading byte order mark is ignored.
-func readSSE(body io.Reader, onData func([]byte) error) error {
+// readSSE follows the WHATWG event stream format: lines end in CRLF, LF, or
+// CR, and a leading byte order mark is ignored.
+func readSSE(body io.Reader, onEvent func(event string, data []byte) error) error {
 	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 0, 64<<10), MaxMessageBytes)
-	sc.Split(scanSSELines)
+	sc.Buffer(make([]byte, 0, 64<<10), len("data: \n")+MaxMessageBytes)
+	sc.Split(sseLineSplitter())
 	var event string
 	var data bytes.Buffer
 	first := true
@@ -501,8 +512,11 @@ func readSSE(body io.Reader, onData func([]byte) error) error {
 			first = false
 		}
 		if len(line) == 0 {
-			if data.Len() > 0 && (event == "" || event == "message") {
-				if err := onData(bytes.Clone(data.Bytes())); err != nil {
+			if data.Len() > 0 {
+				if event == "" {
+					event = "message"
+				}
+				if err := onEvent(event, bytes.Clone(data.Bytes())); err != nil {
 					return err
 				}
 			}
@@ -531,28 +545,28 @@ func readSSE(body io.Reader, onData func([]byte) error) error {
 	return io.ErrUnexpectedEOF
 }
 
-func scanSSELines(data []byte, atEOF bool) (int, []byte, error) {
-	for i, b := range data {
-		switch b {
-		case '\n':
-			return i + 1, data[:i], nil
-		case '\r':
-			if i+1 < len(data) {
-				if data[i+1] == '\n' {
-					return i + 2, data[:i], nil
-				}
-				return i + 1, data[:i], nil
-			}
-			if atEOF {
-				return i + 1, data[:i], nil
-			}
-			return 0, nil, nil
+// sseLineSplitter ends a line at a CR without waiting for the next byte,
+// because a server that ends lines with CR can pause after one. An LF right
+// after a CR is skipped.
+func sseLineSplitter() bufio.SplitFunc {
+	afterCR := false
+	return func(data []byte, atEOF bool) (int, []byte, error) {
+		skip := 0
+		if afterCR && len(data) > 0 && data[0] == '\n' {
+			skip = 1
 		}
+		if i := bytes.IndexAny(data[skip:], "\r\n"); i >= 0 {
+			afterCR = data[skip+i] == '\r'
+			return skip + i + 1, data[skip : skip+i], nil
+		}
+		if atEOF && len(data) > skip {
+			return len(data), data[skip:], nil
+		}
+		if skip > 0 {
+			afterCR = false
+		}
+		return skip, nil, nil
 	}
-	if atEOF && len(data) > 0 {
-		return len(data), data, nil
-	}
-	return 0, nil, nil
 }
 
 func isClosed(ch <-chan struct{}) bool {

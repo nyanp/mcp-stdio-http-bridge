@@ -28,6 +28,23 @@ func TestEnvProxy(t *testing.T) {
 	}
 }
 
+func TestEnvProxyLegacySSE(t *testing.T) {
+	srv := mockmcp.NewLegacy(t)
+	proxy := mockmcp.StartProxy(t)
+	serverURL := onTestHost(t, srv.URL)
+	h := startBridge(t, binary("HTTPS_PROXY="+proxy.URL), serverURL)
+	h.initialize("2025-06-18")
+	if res := h.call(1, "ping", nil); res.Error != nil {
+		t.Fatalf("ping: %v", res.Error)
+	}
+	if c := within(t, "CONNECT", proxy.Connects); c.Target != hostPort(t, serverURL) {
+		t.Errorf("CONNECT %s, want %s", c.Target, hostPort(t, serverURL))
+	}
+	if log := h.logText(); !strings.Contains(log, "transport=sse") {
+		t.Errorf("log does not show the legacy transport:\n%s", log)
+	}
+}
+
 func TestEnvProxyCredentials(t *testing.T) {
 	srv := mockmcp.New(t)
 	proxy := mockmcp.StartProxy(t)
@@ -123,20 +140,24 @@ func TestProxyFailuresAreClassified(t *testing.T) {
 }
 
 func TestProxyAuthFailureWhileShuttingDownExits1(t *testing.T) {
-	srv := mockmcp.New(t)
-	proxy := mockmcp.StartProxy(t)
-	proxy.SetStatus(http.StatusProxyAuthRequired)
-	release := proxy.Hold()
-	h := startBridge(t, binary("HTTPS_PROXY="+proxy.URL), onTestHost(t, srv.URL))
-	h.send(`{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`)
-	within(t, "CONNECT", proxy.Connects)
-	h.p.stdin.Close()
-	release()
-	if code := h.wait(); code != 1 {
-		t.Errorf("exit code = %d, want 1", code)
-	}
-	if got := h.errorClass(); got != "proxy_auth_required" {
-		t.Errorf("class = %q, want proxy_auth_required", got)
+	for _, tr := range []transport{streamableViaAuto, legacySSE} {
+		t.Run(tr.name, func(t *testing.T) {
+			srv := tr.newServer(t)
+			proxy := mockmcp.StartProxy(t)
+			proxy.SetStatus(http.StatusProxyAuthRequired)
+			release := proxy.Hold()
+			h := startBridge(t, binary("HTTPS_PROXY="+proxy.URL), onTestHost(t, srv.URL), tr.config)
+			h.send(`{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`)
+			within(t, "CONNECT", proxy.Connects)
+			h.p.stdin.Close()
+			release()
+			if code := h.wait(); code != 1 {
+				t.Errorf("exit code = %d, want 1", code)
+			}
+			if got := h.errorClass(); got != "proxy_auth_required" {
+				t.Errorf("class = %q, want proxy_auth_required", got)
+			}
+		})
 	}
 }
 
