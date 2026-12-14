@@ -2,27 +2,96 @@ package bridge
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
+	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockoauth"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/oauth"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/tokenstore"
 )
 
 func TestLegacySSEEndpointTimeout(t *testing.T) {
+	for name, setup := range map[string]func(*mockmcp.Server){
+		"no endpoint event": func(srv *mockmcp.Server) { srv.SetEndpoint("") },
+		"no answer to the GET": func(srv *mockmcp.Server) {
+			srv.Wrap(func(http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case <-r.Context().Done():
+					case <-srv.Done():
+					}
+				})
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := mockmcp.NewLegacy(t)
+			setup(srv)
+			u, _ := url.Parse(srv.URL)
+			pool := x509.NewCertPool()
+			pool.AppendCertsFromPEM(mockmcp.CAPEM())
+			s := newLegacySSE(u, NewHTTPClient(nil, pool), slog.New(slog.NewTextHandler(io.Discard, nil)), 50*time.Millisecond)
+			defer s.Close()
+
+			id, _ := jsonrpc.MakeID(float64(0))
+			if err := s.Write(context.Background(), &jsonrpc.Request{ID: id, Method: "initialize"}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			msg, err := s.Read(ctx)
+			res, ok := msg.(*jsonrpc.Response)
+			if err != nil || !ok || res.ID != id || res.Error == nil || !strings.Contains(res.Error.Error(), "no SSE endpoint event") {
+				t.Fatalf("Read = %v, %v, want an endpoint timeout error for initialize", msg, err)
+			}
+			if _, err := s.Read(ctx); err == nil || !strings.Contains(err.Error(), "no SSE endpoint event") {
+				t.Errorf("second Read error = %v, want the endpoint timeout", err)
+			}
+		})
+	}
+}
+
+func TestLegacySSEEndpointTimeoutExcludesSignIn(t *testing.T) {
+	const timeout = 300 * time.Millisecond
 	srv := mockmcp.NewLegacy(t)
-	srv.SetEndpoint("")
-	u, _ := url.Parse(srv.URL)
+	as := mockoauth.New(t, srv.URL)
+	srv.Wrap(as.Protect)
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(mockmcp.CAPEM())
-	s := newLegacySSE(u, NewHTTPClient(nil, pool), slog.New(slog.NewTextHandler(io.Discard, nil)), 50*time.Millisecond)
+	base := NewHTTPClient(nil, pool)
+	browser := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}, DisableKeepAlives: true}}
+	var signingIn sync.WaitGroup
+	t.Cleanup(signingIn.Wait)
+	session := oauth.NewSession(base, oauth.Options{
+		ServerURL: srv.URL,
+		Store:     tokenstore.New(t.TempDir()),
+		OpenBrowser: func(authURL string) error {
+			signingIn.Go(func() {
+				time.Sleep(3 * timeout)
+				if resp, err := browser.Get(authURL); err == nil {
+					resp.Body.Close()
+				}
+			})
+			return nil
+		},
+		AuthTimeout: time.Minute,
+		OnFatal:     func(error) {},
+		Log:         slog.New(slog.DiscardHandler),
+	})
+	u, _ := url.Parse(srv.URL)
+	s := newLegacySSE(u, oauth.NewClient(base, session), slog.New(slog.DiscardHandler), timeout)
 	defer s.Close()
 
 	id, _ := jsonrpc.MakeID(float64(0))
@@ -32,12 +101,8 @@ func TestLegacySSEEndpointTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	msg, err := s.Read(ctx)
-	res, ok := msg.(*jsonrpc.Response)
-	if err != nil || !ok || res.ID != id || res.Error == nil || !strings.Contains(res.Error.Error(), "no SSE endpoint event") {
-		t.Fatalf("Read = %v, %v, want an endpoint timeout error for initialize", msg, err)
-	}
-	if _, err := s.Read(ctx); err == nil || !strings.Contains(err.Error(), "no SSE endpoint event") {
-		t.Errorf("second Read error = %v, want the endpoint timeout", err)
+	if res, ok := msg.(*jsonrpc.Response); err != nil || !ok || res.Error != nil {
+		t.Fatalf("Read = %v, %v; want the initialize result after a sign-in longer than the endpoint timeout", msg, err)
 	}
 }
 

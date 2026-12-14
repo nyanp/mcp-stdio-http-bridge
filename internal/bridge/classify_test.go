@@ -57,7 +57,7 @@ func TestHTTPSProxyClosedDuringConnectIsClassified(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(proxy.Certificate())
 
-	if got := failureClass(t, NewHTTPClient(proxyURL, roots), "https://mcp.test/mcp"); got != "proxy" {
+	if got := failureClass(t, NewHTTPClient(http.ProxyURL(proxyURL), roots), "https://mcp.test/mcp"); got != "proxy" {
 		t.Errorf("class = %q, want proxy", got)
 	}
 }

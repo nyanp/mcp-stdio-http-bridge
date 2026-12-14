@@ -75,19 +75,15 @@ var _ mcp.Connection = (*Remote)(nil)
 
 const noResponse = 0
 
-// NewHTTPClient returns the client the bridge uses for the remote server. It
-// connects through proxyURL, or directly when proxyURL is nil. It trusts
-// rootCAs, or the operating system's trust store when rootCAs is nil. It
-// bounds connection setup but not response time, because a tool call's SSE
-// response stays open until the tool finishes. It refuses redirects so
-// requests reach only the configured URL. Its errors from the proxy's
-// CONNECT exchange and from TLS handshakes carry sentinels that classify
-// matches.
-func NewHTTPClient(proxyURL *url.URL, rootCAs *x509.CertPool) *http.Client {
-	var proxy func(*http.Request) (*url.URL, error)
-	if proxyURL != nil {
-		proxy = http.ProxyURL(proxyURL)
-	}
+// NewHTTPClient returns the client the bridge uses for the remote server and
+// sign-in. It connects through the proxy that proxy returns for each request,
+// or directly when proxy is nil. It trusts rootCAs, or the operating system's
+// trust store when rootCAs is nil. It bounds connection setup but not response
+// time, because a tool call's SSE response stays open until the tool finishes.
+// It refuses redirects so requests reach only the configured URL. Its errors
+// from the proxy's CONNECT exchange and from TLS handshakes carry sentinels
+// that classify matches.
+func NewHTTPClient(proxy func(*http.Request) (*url.URL, error), rootCAs *x509.CertPool) *http.Client {
 	return &http.Client{
 		Transport: &tracedTransport{
 			Transport: &http.Transport{
@@ -101,7 +97,6 @@ func NewHTTPClient(proxyURL *url.URL, rootCAs *x509.CertPool) *http.Client {
 				ExpectContinueTimeout:  time.Second,
 				ForceAttemptHTTP2:      true,
 			},
-			proxy: proxyURL,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("redirects are not allowed")
@@ -290,9 +285,12 @@ func (r *Remote) deliver(msg jsonrpc.Message) {
 	}
 }
 
+// post sends msg and handles the failure. Close cancels r.ctx once a
+// notification's status arrives, so the failure the status means can come
+// after the cancel. A fatal one still ends the connection.
 func (r *Remote) post(msg jsonrpc.Message, call *jsonrpc.Request, accepted func()) {
 	err := r.doPost(msg, call, accepted)
-	if err == nil || r.ctx.Err() != nil {
+	if err == nil || r.ctx.Err() != nil && !fatal(err) {
 		return
 	}
 	r.log.Warn("remote request failed", "msg", describe(msg), "err", err, classAttr(err))

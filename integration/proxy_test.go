@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
+	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockoauth"
 )
 
 func TestEnvProxy(t *testing.T) {
@@ -71,6 +72,40 @@ func TestEnvProxyCredentials(t *testing.T) {
 	for _, credential := range []string{"proxy-account", "secret", token} {
 		if strings.Contains(log, credential) {
 			t.Errorf("log contains %q:\n%s", credential, log)
+		}
+	}
+}
+
+func TestProxyRouteIsPerHost(t *testing.T) {
+	srv := mockmcp.New(t)
+	proxy := mockmcp.StartProxy(t)
+	serverURL := onTestHost(t, srv.URL)
+	as := mockoauth.New(t, serverURL)
+	srv.Wrap(as.Protect)
+	// Without a registration endpoint the sign-in stops before it opens a
+	// browser, after it has read the authorization server's metadata.
+	as.EditMetadata(func(m map[string]any) { delete(m, "registration_endpoint") })
+	h := startBridge(t, binary("HTTPS_PROXY="+proxy.URL), serverURL)
+	res := h.call(0, "initialize", initializeParams("2025-06-18"))
+	if e := wireError(res); e == nil || !strings.Contains(e.Message, "no registration_endpoint") {
+		t.Fatalf("initialize = %v, want the error about the metadata", res.Error)
+	}
+	h.p.stdin.Close()
+	h.wait()
+
+	asHost := hostPort(t, as.Issuer)
+	for len(proxy.Connects) > 0 {
+		if c := <-proxy.Connects; c.Target != hostPort(t, serverURL) {
+			t.Errorf("CONNECT %s, want only %s", c.Target, hostPort(t, serverURL))
+		}
+	}
+	log := h.logText()
+	for _, want := range []string{
+		"host=" + hostPort(t, serverURL) + " source=env proxy=" + proxy.URL,
+		"host=" + asHost + " source=direct proxy=direct",
+	} {
+		if strings.Count(log, " "+want+"\n") != 1 {
+			t.Errorf("log does not show the route %q once:\n%s", want, log)
 		}
 	}
 }

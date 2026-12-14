@@ -149,7 +149,7 @@ func TestResolveLogsRedactedRoute(t *testing.T) {
 	var logs bytes.Buffer
 	target, _ := url.Parse("https://127.0.0.1:9000/mcp")
 	r := Resolve(target, slog.New(slog.NewTextHandler(&logs, nil)))
-	if r.URL != nil || !strings.Contains(logs.String(), "msg=\"proxy route\" source=direct proxy=direct") {
+	if r.URL != nil || !strings.Contains(logs.String(), "msg=\"proxy route\" host=127.0.0.1:9000 source=direct proxy=direct") {
 		t.Errorf("route %+v, log %q", r, logs.String())
 	}
 }

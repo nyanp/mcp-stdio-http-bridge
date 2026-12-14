@@ -119,22 +119,32 @@ func getJSON(ctx context.Context, hc *http.Client, rawURL string, v any) (bool, 
 	req.Header.Set("Accept", "application/json")
 	resp, err := noRedirect.Do(req)
 	if err != nil {
-		return false, err
+		return false, withoutQuery(err)
 	}
 	defer resp.Body.Close()
+	shown, _, _ := strings.Cut(rawURL, "?")
 	switch {
 	case resp.StatusCode >= 400 && resp.StatusCode < 500:
 		return false, nil
 	case resp.StatusCode != http.StatusOK:
-		return false, fmt.Errorf("GET %s: HTTP %s", rawURL, resp.Status)
+		return false, fmt.Errorf("GET %s: HTTP %s", shown, resp.Status)
 	}
 	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt != "application/json" {
-		return false, fmt.Errorf("GET %s: content type %q is not application/json", rawURL, mt)
+		return false, fmt.Errorf("GET %s: content type %q is not application/json", shown, mt)
 	}
 	if err := readJSON(resp.Body, v); err != nil {
-		return false, fmt.Errorf("GET %s: %w", rawURL, err)
+		return false, fmt.Errorf("GET %s: %w", shown, err)
 	}
 	return true, nil
+}
+
+// withoutQuery drops the query from the URL that a *url.Error in err names,
+// because a query can hold a credential and these errors reach the log.
+func withoutQuery(err error) error {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		ue.URL, _, _ = strings.Cut(ue.URL, "?")
+	}
+	return err
 }
 
 func readJSON(r io.Reader, v any) error {

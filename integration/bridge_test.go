@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -340,6 +341,36 @@ func TestExpiredSessionFailsAndExits(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestExpiredSessionOnLastNotificationExits1(t *testing.T) {
+	forEachMode(t, func(t *testing.T, m mode) {
+		srv := mockmcp.New(t)
+		answered := make(chan struct{})
+		srv.Wrap(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.Header.Get("Mcp-Session-Id") == "" {
+					next.ServeHTTP(w, r)
+					return
+				}
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusNotFound)
+				w.(http.Flusher).Flush()
+				close(answered)
+				select {
+				case <-r.Context().Done():
+				case <-srv.Done():
+				}
+			})
+		})
+		h := startBridge(t, m, srv.URL)
+		h.initialize("2025-06-18")
+		within(t, "404 for notifications/initialized", answered)
+		h.p.stdin.Close()
+		if code := h.wait(); code != 1 {
+			t.Errorf("exit code = %d, want 1", code)
+		}
+	})
 }
 
 func TestStdinEOFExitsCleanly(t *testing.T) {

@@ -17,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
+	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockoauth"
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/app"
 )
 
@@ -155,7 +156,7 @@ func TestLegacyUntrustedEndpointIsRefused(t *testing.T) {
 		"other port":      func(u *url.URL) string { return "https://" + u.Hostname() + ":1/mcp/messages" },
 		"http":            func(u *url.URL) string { return "http://" + u.Host + "/mcp/messages" },
 		"user info":       func(u *url.URL) string { return "https://user@" + u.Host + "/mcp/messages" },
-		"garbage":         func(*url.URL) string { return "%zz" },
+		"garbage":         func(*url.URL) string { return "%zz?token=endpoint-secret" },
 	}
 	for name, endpoint := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -175,6 +176,7 @@ func TestLegacyUntrustedEndpointIsRefused(t *testing.T) {
 				if len(srv.Received) > 0 {
 					t.Errorf("the server received a POST")
 				}
+				wantNoSecret(t, h, res, "endpoint-secret")
 			})
 		})
 	}
@@ -374,4 +376,22 @@ func TestOAuthLegacySSE(t *testing.T) {
 	}
 	e.wantBrowsers(1)
 	h.stop()
+}
+
+func TestLegacyEndpointQueryStaysOutOfErrors(t *testing.T) {
+	const secret = "endpoint-query-secret"
+	srv := mockmcp.NewLegacy(t)
+	srv.SetEndpoint(mockmcp.LegacyEndpoint + "&token=" + secret)
+	e := newAuthEnvFor(t, srv, map[string]string{"transport": "auto"})
+	h := e.start()
+	e.ready(h)
+	e.as.RevokeAll()
+	e.as.SetMode(mockoauth.Deny)
+	res := h.call(1, "ping", nil)
+	h.stop()
+	e.wantBrowsers(2)
+	if e := wireError(res); e == nil || !strings.Contains(e.Message, "access_denied") {
+		t.Fatalf("ping = %v, want the denied sign-in", res.Error)
+	}
+	wantNoSecret(t, h, res, secret)
 }

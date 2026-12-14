@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -19,6 +20,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockoauth"
@@ -362,6 +365,52 @@ func TestOAuthSecurityFailuresStopTheBridge(t *testing.T) {
 	}
 }
 
+func TestOAuthSecurityFailureSurvivesStdinEOF(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	opened := make(chan string, 1)
+	m := mode{name: "inprocess", start: func(_ *testing.T, _ string, args []string) *process {
+		return runApp(args, app.IO{AuthDir: e.authDir, OpenBrowser: func(u string) error { opened <- u; return nil }})
+	}}
+	h := startWithArgs(t, m, e.dir, "--config", e.cfg)
+	h.sendMsg(mockmcp.Request(0, "initialize", initParams()))
+	authURL, err := url.Parse(within(t, "browser", opened))
+	if err != nil {
+		t.Fatal(err)
+	}
+	callback, err := url.Parse(authURL.Query().Get("redirect_uri"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A half-sent request keeps the callback server shutting down for a
+	// second after it rejects the callback, so stdin closes before the
+	// sign-in returns.
+	conn, err := net.Dial("tcp", callback.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	callback.RawQuery = url.Values{"state": {"wrong"}, "code": {"unused"}}.Encode()
+	resp, err := e.browser.client.Get(callback.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("callback status = %d, want 400", resp.StatusCode)
+	}
+
+	h.p.stdin.Close()
+	if code := h.wait(); code != 1 {
+		t.Errorf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(h.p.stderr.String(), "security check failed") {
+		t.Errorf("stderr = %q, want a security error", h.p.stderr.String())
+	}
+}
+
 func TestOAuthStepUpOnInsufficientScope(t *testing.T) {
 	e := newAuthEnv(t, nil)
 	h := e.start()
@@ -372,6 +421,23 @@ func TestOAuthStepUpOnInsufficientScope(t *testing.T) {
 	q := e.wantBrowsers(2)
 	if got := q[1].Get("scope"); got != "mcp:tools offline_access mcp:admin" {
 		t.Errorf("step-up scope = %q, want the granted scope plus mcp:admin", got)
+	}
+}
+
+func TestOAuthStepUpRightAfterFirstSignIn(t *testing.T) {
+	for _, tr := range []transport{streamableViaAuto, legacySSE} {
+		t.Run(tr.name, func(t *testing.T) {
+			e := newAuthEnvFor(t, tr.newServer(t), map[string]string{"transport": cmp.Or(tr.config, "auto")})
+			e.as.RequireScope("mcp:admin")
+			h := e.start()
+			h.initialize("2025-06-18")
+			h.callOK(1, "ping")
+			q := e.wantBrowsers(2)
+			if got := q[1].Get("scope"); got != "mcp:tools offline_access mcp:admin" {
+				t.Errorf("step-up scope = %q, want the granted scope plus mcp:admin", got)
+			}
+			h.stop()
+		})
 	}
 }
 
@@ -635,6 +701,71 @@ func TestOAuthLogsNoSecrets(t *testing.T) {
 	}
 }
 
+func TestOAuthErrorsNameURLsWithoutQuery(t *testing.T) {
+	const secret = "oauth-query-secret"
+	unreachable := func(t *testing.T) string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Close()
+		return "https://" + l.Addr().String() + "/oauth?token=" + secret
+	}
+	failing := func(t *testing.T) string {
+		srv := mockmcp.StartTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}), mockmcp.TLSOptions{})
+		return srv.Origin + "/prm?token=" + secret
+	}
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, e *authEnv)
+		want  string
+	}{
+		{"unreachable resource metadata", func(t *testing.T, e *authEnv) { e.challengeWith(unreachable(t)) }, "protected resource metadata"},
+		{"failing resource metadata", func(t *testing.T, e *authEnv) { e.challengeWith(failing(t)) }, "HTTP 500"},
+		{"unreachable registration endpoint", func(t *testing.T, e *authEnv) {
+			e.as.EditMetadata(func(m map[string]any) { m["registration_endpoint"] = unreachable(t) })
+		}, "client registration failed"},
+		{"unreachable token endpoint", func(t *testing.T, e *authEnv) {
+			e.as.EditMetadata(func(m map[string]any) { m["token_endpoint"] = unreachable(t) })
+		}, "browser sign-in failed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAuthEnv(t, nil)
+			c.setup(t, e)
+			h := e.start()
+			res := h.call(0, "initialize", initParams())
+			h.stop()
+			if e := wireError(res); e == nil || !strings.Contains(e.Message, c.want) {
+				t.Fatalf("initialize = %v, want an error mentioning %q", res.Error, c.want)
+			}
+			wantNoSecret(t, h, res, secret)
+		})
+	}
+}
+
+// challengeWith makes the MCP server answer every request with a 401 whose
+// resource_metadata is u.
+func (e *authEnv) challengeWith(u string) {
+	e.mcp.Wrap(func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+u+`"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		})
+	})
+}
+
+func wantNoSecret(t *testing.T, h *host, res *jsonrpc.Response, secret string) {
+	t.Helper()
+	for where, text := range map[string]string{"log": h.logText(), "stderr": h.p.stderr.String(), "error response": fmt.Sprint(res.Error)} {
+		if strings.Contains(text, secret) {
+			t.Errorf("the %s shows a URL query:\n%s", where, text)
+		}
+	}
+}
+
 func TestResetAuth(t *testing.T) {
 	e := newAuthEnv(t, nil)
 	h := e.start()
@@ -653,6 +784,30 @@ func TestResetAuth(t *testing.T) {
 	h = e.start()
 	h.initialize("2025-06-18")
 	e.wantBrowsers(2)
+}
+
+func TestSavedSignInIgnoresHostCase(t *testing.T) {
+	srv := mockmcp.New(t)
+	srv.URL = strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
+	e := newAuthEnvFor(t, srv, nil)
+	h := e.start()
+	h.initialize("2025-06-18")
+	h.stop()
+
+	data := mustJSON(map[string]string{"server_url": strings.Replace(srv.URL, "localhost", "LocalHost", 1), "ca_file": "ca.pem"})
+	if err := os.WriteFile(e.cfg, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h = e.start()
+	h.initialize("2025-06-18")
+	h.stop()
+	e.wantBrowsers(1)
+
+	stderr := &syncBuffer{}
+	code := app.Run(context.Background(), []string{"--config", e.cfg, "--reset-auth"}, app.IO{Stderr: stderr, AuthDir: e.authDir})
+	if want := "mcp-bridge: deleted the saved sign-in for " + srv.URL + "\n"; code != 0 || stderr.String() != want {
+		t.Errorf("--reset-auth: exit %d, stderr %q; want 0 and %q", code, stderr.String(), want)
+	}
 }
 
 type nopCloser struct{ *syncBuffer }

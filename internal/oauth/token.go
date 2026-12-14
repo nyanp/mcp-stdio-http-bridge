@@ -48,7 +48,7 @@ func requestToken(ctx context.Context, hc *http.Client, endpoint string, c *clie
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, withoutQuery(err)
 	}
 	defer resp.Body.Close()
 
