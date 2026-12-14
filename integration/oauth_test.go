@@ -655,6 +655,30 @@ func TestResetAuth(t *testing.T) {
 	e.wantBrowsers(2)
 }
 
+func TestSavedSignInIgnoresHostCase(t *testing.T) {
+	srv := mockmcp.New(t)
+	srv.URL = strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
+	e := newAuthEnvFor(t, srv, nil)
+	h := e.start()
+	h.initialize("2025-06-18")
+	h.stop()
+
+	data := mustJSON(map[string]string{"server_url": strings.Replace(srv.URL, "localhost", "LocalHost", 1), "ca_file": "ca.pem"})
+	if err := os.WriteFile(e.cfg, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h = e.start()
+	h.initialize("2025-06-18")
+	h.stop()
+	e.wantBrowsers(1)
+
+	stderr := &syncBuffer{}
+	code := app.Run(context.Background(), []string{"--config", e.cfg, "--reset-auth"}, app.IO{Stderr: stderr, AuthDir: e.authDir})
+	if want := "mcp-bridge: deleted the saved sign-in for " + srv.URL + "\n"; code != 0 || stderr.String() != want {
+		t.Errorf("--reset-auth: exit %d, stderr %q; want 0 and %q", code, stderr.String(), want)
+	}
+}
+
 type nopCloser struct{ *syncBuffer }
 
 func (nopCloser) Close() error { return nil }

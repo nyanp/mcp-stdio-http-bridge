@@ -18,17 +18,25 @@ import (
 )
 
 func TestParseServerURL(t *testing.T) {
-	valid := []string{
-		"https://customer.example.com/mcp",
-		"https://customer.example.com:8443/mcp",
-		"https://customer.example.com",
-		"https://127.0.0.1:9000/a/b",
-		"HTTPS://customer.example.com/mcp",
+	valid := map[string]string{
+		"https://customer.example.com/mcp":      "https://customer.example.com/mcp",
+		"https://customer.example.com:8443/mcp": "https://customer.example.com:8443/mcp",
+		"https://customer.example.com":          "https://customer.example.com",
+		"https://127.0.0.1:9000/a/b":            "https://127.0.0.1:9000/a/b",
+		"HTTPS://customer.example.com/mcp":      "https://customer.example.com/mcp",
+		"https://MCP.Example.COM/MCP":           "https://mcp.example.com/MCP",
+		"https://mcp.example.com:443/mcp":       "https://mcp.example.com/mcp",
+		"https://[::1]:443/mcp":                 "https://[::1]/mcp",
+		"https://mcp.example.com:4443/mcp":      "https://mcp.example.com:4443/mcp",
+		"https://mcp.example.com/a%2Fb":         "https://mcp.example.com/a%2Fb",
 	}
-	for _, raw := range valid {
-		if _, err := ParseServerURL(raw); err != nil {
-			t.Errorf("ParseServerURL(%q) = %v, want ok", raw, err)
+	for raw, want := range valid {
+		if u, err := ParseServerURL(raw); err != nil || u.String() != want {
+			t.Errorf("ParseServerURL(%q) = %v, %v; want %s", raw, u, err, want)
 		}
+	}
+	if u, err := ParseServerURL("https://İ.example.com/mcp"); err != nil || u.Hostname() != "İ.example.com" {
+		t.Errorf("ParseServerURL changed a non-ASCII host: %v, %v", u, err)
 	}
 	invalid := []string{
 		"",
