@@ -362,6 +362,52 @@ func TestOAuthSecurityFailuresStopTheBridge(t *testing.T) {
 	}
 }
 
+func TestOAuthSecurityFailureSurvivesStdinEOF(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	opened := make(chan string, 1)
+	m := mode{name: "inprocess", start: func(_ *testing.T, _ string, args []string) *process {
+		return runApp(args, app.IO{AuthDir: e.authDir, OpenBrowser: func(u string) error { opened <- u; return nil }})
+	}}
+	h := startWithArgs(t, m, e.dir, "--config", e.cfg)
+	h.sendMsg(mockmcp.Request(0, "initialize", initParams()))
+	authURL, err := url.Parse(within(t, "browser", opened))
+	if err != nil {
+		t.Fatal(err)
+	}
+	callback, err := url.Parse(authURL.Query().Get("redirect_uri"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A half-sent request keeps the callback server shutting down for a
+	// second after it rejects the callback, so stdin closes before the
+	// sign-in returns.
+	conn, err := net.Dial("tcp", callback.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	callback.RawQuery = url.Values{"state": {"wrong"}, "code": {"unused"}}.Encode()
+	resp, err := e.browser.client.Get(callback.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("callback status = %d, want 400", resp.StatusCode)
+	}
+
+	h.p.stdin.Close()
+	if code := h.wait(); code != 1 {
+		t.Errorf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(h.p.stderr.String(), "security check failed") {
+		t.Errorf("stderr = %q, want a security error", h.p.stderr.String())
+	}
+}
+
 func TestOAuthStepUpOnInsufficientScope(t *testing.T) {
 	e := newAuthEnv(t, nil)
 	h := e.start()
