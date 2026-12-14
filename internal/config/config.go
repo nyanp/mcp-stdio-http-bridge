@@ -297,7 +297,9 @@ func ParseHTTPSURL(raw string) (*url.URL, error) {
 // ErrInvalidServerURL is wrapped by every ParseServerURL failure.
 var ErrInvalidServerURL = errors.New("invalid server URL")
 
-// ParseServerURL accepts what ParseHTTPSURL accepts, without a query.
+// ParseServerURL accepts what ParseHTTPSURL accepts, without a query. The
+// URL names the saved sign-in, so it returns one spelling for each server:
+// the host in lower case, without the default port.
 func ParseServerURL(raw string) (*url.URL, error) {
 	u, err := ParseHTTPSURL(raw)
 	switch {
@@ -306,7 +308,19 @@ func ParseServerURL(raw string) (*url.URL, error) {
 	case u.RawQuery != "" || u.ForceQuery:
 		return nil, fmt.Errorf("%w: query is not allowed", ErrInvalidServerURL)
 	}
+	u.Host = strings.TrimSuffix(asciiLower(u.Host), ":443")
 	return u, nil
+}
+
+// asciiLower exists because strings.ToLower maps "İ.example" to
+// "i.example", a different host.
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + 'a' - 'A'
+		}
+		return r
+	}, s)
 }
 
 // ErrInvalidClientMetadataURL is wrapped by every ParseClientMetadataURL
