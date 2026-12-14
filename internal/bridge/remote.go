@@ -156,7 +156,8 @@ func (r *Remote) Write(_ context.Context, msg jsonrpc.Message) error {
 		return r.failErr
 	default:
 	}
-	call, _ := msg.(*jsonrpc.Request)
+	req, _ := msg.(*jsonrpc.Request)
+	call := req
 	if call != nil && !call.IsCall() {
 		call = nil
 	}
@@ -166,12 +167,19 @@ func (r *Remote) Write(_ context.Context, msg jsonrpc.Message) error {
 		r.mu.Unlock()
 		return net.ErrClosed
 	}
+	// Later messages wait until the server accepts initialize and then
+	// notifications/initialized, so they reach it in the order the host sent.
 	waitFor := r.initAccepted
 	var initDone chan struct{}
-	if call != nil && call.Method == "initialize" {
-		initDone = make(chan struct{})
-		r.initAccepted = initDone
+	switch {
+	case call != nil && call.Method == "initialize":
 		waitFor = nil
+		initDone = make(chan struct{})
+	case call == nil && req != nil && req.Method == "notifications/initialized":
+		initDone = make(chan struct{})
+	}
+	if initDone != nil {
+		r.initAccepted = initDone
 	}
 	if call == nil {
 		r.unaccepted.Add(1)
@@ -191,10 +199,17 @@ func (r *Remote) Write(_ context.Context, msg jsonrpc.Message) error {
 		})
 		defer accepted()
 		if waitFor != nil && !isClosed(waitFor) {
-			select {
-			case <-waitFor:
-			case <-r.closing:
-				return
+			// Close delivers pending notifications and responses, so only
+			// requests give up here. waitFor always closes: the message it
+			// gates is posted or abandoned, and Close cancels slow posts.
+			if call == nil {
+				<-waitFor
+			} else {
+				select {
+				case <-waitFor:
+				case <-r.closing:
+					return
+				}
 			}
 		}
 		r.post(msg, call, accepted)
