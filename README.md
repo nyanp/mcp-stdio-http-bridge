@@ -47,4 +47,4 @@ Without `--config`, the bridge reads `mcp-bridge-config.json` from the executabl
 
 `ca_file` is optional. It names a PEM file of CA certificates that the bridge trusts in addition to the Windows certificate store. A relative path is relative to the config file. The file must contain only `CERTIFICATE` blocks.
 
-The bridge connects directly to a loopback server. Otherwise, when `HTTPS_PROXY` is set, it uses that proxy unless `NO_PROXY` matches the server. Otherwise it uses the Windows proxy settings, including automatic detection and PAC files. Proxies that require NTLM or Kerberos authentication are not supported.
+The bridge uses `HTTPS_PROXY` and `NO_PROXY` if `HTTPS_PROXY` is set, and otherwise the Windows proxy settings, including PAC files. It does not support NTLM or Kerberos proxy authentication.
