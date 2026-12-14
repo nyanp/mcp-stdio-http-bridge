@@ -263,6 +263,18 @@ func TestFind(t *testing.T) {
 		}
 	})
 
+	t.Run("a dangling link does not fall through", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		link := filepath.Join(exeDir, FileName)
+		if err := os.Symlink(filepath.Join(exeDir, "missing.json"), link); err != nil {
+			t.Skipf("cannot create a symlink: %v", err)
+		}
+		write(t, home, valid)
+		if got, err := find(exeDir, home); got != link || err != nil {
+			t.Errorf("find = %q, %v; want %q", got, err, link)
+		}
+	})
+
 	t.Run("neither exists", func(t *testing.T) {
 		exeDir, home := t.TempDir(), t.TempDir()
 		_, err := find(exeDir, home)
@@ -285,6 +297,24 @@ func TestDataDir(t *testing.T) {
 		t.Fatalf("second DataDir = %q, %v; want %q", dir, err, want)
 	}
 	checkPrivate(t, want)
+}
+
+func TestDataDirRefusesLinks(t *testing.T) {
+	for kind, plant := range linkKinds {
+		t.Run(kind, func(t *testing.T) {
+			exeDir, target := t.TempDir(), t.TempDir()
+			loosen(t, target)
+			link := filepath.Join(exeDir, "mcp-bridge-data", currentUserID(t))
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			plant(t, link, target)
+			if dir, err := DataDir(exeDir); err == nil || !strings.Contains(err.Error(), "cannot create data directory "+link) {
+				t.Errorf("DataDir = %q, %v; want the data directory error", dir, err)
+			}
+			checkLoose(t, target)
+		})
+	}
 }
 
 func TestDataDirUnwritable(t *testing.T) {
