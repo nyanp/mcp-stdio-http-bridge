@@ -442,8 +442,9 @@ func TestConfigLookup(t *testing.T) {
 		return path
 	}
 	writeConfig(filepath.Join(exeDir, config.FileName), "https://127.0.0.1:1/exe-dir")
-	writeConfig(filepath.Join(home, config.FileName), "https://127.0.0.1:1/home")
+	homeConfig := writeConfig(filepath.Join(home, config.FileName), "https://127.0.0.1:1/home")
 	flagConfig := writeConfig(filepath.Join(t.TempDir(), "flag.json"), "https://127.0.0.1:1/flag")
+	exeWithoutConfig := copyBridge(t, t.TempDir())
 
 	run := func(exe, home string, args ...string) (logs, stderr string, err error) {
 		t.Helper()
@@ -461,15 +462,19 @@ func TestConfigLookup(t *testing.T) {
 
 	for _, c := range []struct {
 		name string
+		exe  string
 		args []string
-		want string
+		want []string
 	}{
-		{"next to the executable", nil, "server_url=https://127.0.0.1:1/exe-dir"},
-		{"--config overrides", []string{"--config", flagConfig}, "server_url=https://127.0.0.1:1/flag"},
+		{"next to the executable", exe, nil, []string{"server_url=https://127.0.0.1:1/exe-dir"}},
+		{"--config overrides", exe, []string{"--config", flagConfig}, []string{"server_url=https://127.0.0.1:1/flag"}},
+		{"home directory", exeWithoutConfig, nil, []string{"config=" + homeConfig + " ", "server_url=https://127.0.0.1:1/home"}},
 	} {
-		logs, stderr, err := run(exe, home, c.args...)
-		if err != nil || !strings.Contains(logs, c.want) {
-			t.Errorf("%s: err %v, want log %q\nstderr:\n%s\nlog:\n%s", c.name, err, c.want, stderr, logs)
+		logs, stderr, err := run(c.exe, home, c.args...)
+		for _, want := range c.want {
+			if err != nil || !strings.Contains(logs, want) {
+				t.Errorf("%s: err %v, want log %q\nstderr:\n%s\nlog:\n%s", c.name, err, want, stderr, logs)
+			}
 		}
 	}
 
