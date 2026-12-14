@@ -32,9 +32,15 @@ quiet() { grep -vE '^ *(=== (RUN|PAUSE|CONT)|--- PASS)'; }
 
 windows() { CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$@"; }
 
+bridge_version() {
+	local v=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
+	[[ $v =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && v=${v#v}
+	echo "$v"
+}
+
 build_exe() {
 	local version date
-	version=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
+	version=$(bridge_version)
 	date=${BUILD_DATE:-$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)}
 	mkdir -p "$(dirname "$1")"
 	windows "$GO" build -trimpath -buildvcs=true \
@@ -77,10 +83,22 @@ step() {
 	sbom)
 		mkdir -p "$DIST"
 		GOOS=windows GOARCH=amd64 "$(tool cyclonedx-gomod)" app -main cmd/mcp-bridge -licenses -json -output "$DIST/mcp-bridge.cdx.json" . ;;
+	notices)
+		lic=$(tool go-licenses)
+		mkdir -p "$DIST"
+		GOOS=windows GOARCH=amd64 "$lic" report ./cmd/mcp-bridge --ignore "$MODULE" > "$DIST/THIRD_PARTY_LICENSES.csv" 2>/dev/null
+		GOOS=windows GOARCH=amd64 "$lic" save ./cmd/mcp-bridge --ignore "$MODULE" --force --save_path "$DIST/third_party" 2>/dev/null
+		mkdir -p "$DIST/third_party/go"
+		cp "$("$GO" env GOROOT)/LICENSE" "$DIST/third_party/go/LICENSE" ;;
+	zip)
+		rm -f "$DIST"/mcp-bridge-*-windows-amd64.zip
+		files=("$EXE" "$DIST/THIRD_PARTY_LICENSES.csv" "$DIST/third_party")
+		if [[ -f LICENSE ]]; then files+=(LICENSE); fi
+		python3 -m zipfile -c "$DIST/mcp-bridge-$(bridge_version)-windows-amd64.zip" "${files[@]}" ;;
 	checksums)
-		(cd "$DIST" && sha256sum mcp-bridge.exe mcp-bridge.cdx.json > SHA256SUMS && cat SHA256SUMS) ;;
+		(cd "$DIST" && sha256sum mcp-bridge.exe mcp-bridge-*-windows-amd64.zip mcp-bridge.cdx.json THIRD_PARTY_LICENSES.csv > SHA256SUMS && cat SHA256SUMS) ;;
 	check) for s in fmt-check tidy-check vet dll-check staticcheck vulncheck licenses; do step "$s"; done ;;
-	dist) for s in repro vulncheck-binary sbom checksums; do step "$s"; done ;;
+	dist) for s in repro vulncheck-binary sbom notices zip checksums; do step "$s"; done ;;
 	ci) for s in check test-race dist; do step "$s"; done ;;
 	*) echo "unknown step $1" >&2; return 2 ;;
 	esac
