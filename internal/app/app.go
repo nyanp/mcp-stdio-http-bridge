@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/bridge"
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/config"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/proxy"
 )
 
 // version and buildDate are set at build time with -ldflags
@@ -37,13 +37,10 @@ const (
 	ExitUsage = 2
 )
 
-// IO is what the bridge reads and writes. HTTPClient is nil in production,
-// which selects bridge.NewHTTPClient(nil).
 type IO struct {
-	Stdin      io.ReadCloser
-	Stdout     io.WriteCloser
-	Stderr     io.Writer
-	HTTPClient *http.Client
+	Stdin  io.ReadCloser
+	Stdout io.WriteCloser
+	Stderr io.Writer
 }
 
 // Run runs mcp-bridge with args and returns its exit code. It returns when
@@ -52,8 +49,8 @@ func Run(ctx context.Context, args []string, std IO) int {
 	fs := flag.NewFlagSet("mcp-bridge", flag.ContinueOnError)
 	fs.SetOutput(std.Stderr)
 	showVersion := fs.Bool("version", false, "print version information and exit")
-	configPath := fs.String("config", "", "path to config.json (default: per-user, then machine-wide location)")
-	logPath := fs.String("log-file", "", "path to the log file (default: "+config.DefaultLogPath()+")")
+	configPath := fs.String("config", "", "path to the config file (default: "+config.FileName+" next to the executable, then in the home directory)")
+	logPath := fs.String("log-file", "", "path to the log file (default: "+filepath.Join("mcp-bridge-data", "<user id>", "logs", "mcp-bridge.log")+" in the executable's directory)")
 	debugLog := fs.Bool("debug", false, "log the method and ID of every relayed message")
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
@@ -67,6 +64,14 @@ func Run(ctx context.Context, args []string, std IO) int {
 		return ExitOK
 	}
 
+	if *logPath == "" {
+		dir, err := dataDir()
+		if err != nil {
+			fmt.Fprintf(std.Stderr, "mcp-bridge: %v; put mcp-bridge.exe in a folder you can write to, or pass --log-file\n", err)
+			return ExitError
+		}
+		*logPath = filepath.Join(dir, "logs", "mcp-bridge.log")
+	}
 	log, closeLog, err := openLog(*logPath, *debugLog)
 	if err != nil {
 		fmt.Fprintf(std.Stderr, "mcp-bridge: open log: %v\n", err)
@@ -84,18 +89,20 @@ func Run(ctx context.Context, args []string, std IO) int {
 
 func serve(ctx context.Context, configPath string, std IO, log *slog.Logger) error {
 	if configPath == "" {
-		configPath = config.DefaultPath()
+		path, err := config.DefaultPath()
+		if err != nil {
+			return fmt.Errorf("load config: %w", err)
+		}
+		configPath = path
 	}
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
-	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted())
+	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile())
 
-	client := std.HTTPClient
-	if client == nil {
-		client = bridge.NewHTTPClient(nil)
-	}
+	route := proxy.Resolve(cfg.ServerURL(), log)
+	client := bridge.NewHTTPClient(route.URL, cfg.RootCAs())
 	local, err := (&mcp.IOTransport{Reader: std.Stdin, Writer: std.Stdout}).Connect(ctx)
 	if err != nil {
 		return err
@@ -109,10 +116,15 @@ func serve(ctx context.Context, configPath string, std IO, log *slog.Logger) err
 	return err
 }
 
-func openLog(path string, debugLevel bool) (*slog.Logger, func(), error) {
-	if path == "" {
-		path = config.DefaultLogPath()
+func dataDir() (string, error) {
+	exeDir, err := config.ExeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot create data directory: %w", err)
 	}
+	return config.DataDir(exeDir)
+}
+
+func openLog(path string, debugLevel bool) (*slog.Logger, func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, nil, err
 	}

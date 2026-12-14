@@ -1,11 +1,17 @@
 package integration
 
 import (
+	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +20,7 @@ import (
 
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/app"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/config"
 )
 
 func TestInitializePassesRemoteResultThrough(t *testing.T) {
@@ -21,7 +28,7 @@ func TestInitializePassesRemoteResultThrough(t *testing.T) {
 		t.Run(version, func(t *testing.T) {
 			forEachMode(t, func(t *testing.T, m mode) {
 				srv := mockmcp.New(t)
-				h := startBridge(t, m, srv.TLSServer)
+				h := startBridge(t, m, srv.URL)
 				res := h.initialize(version)
 
 				var got, want any
@@ -61,7 +68,7 @@ func TestToolsListAndCall(t *testing.T) {
 			json.Unmarshal(e.Request.Params, &p)
 			e.Reply(map[string]any{"content": []any{map[string]any{"type": "text", "text": string(p.Arguments)}}})
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.initialize("2025-06-18")
 
 		res := h.call("list", "tools/list", nil)
@@ -85,7 +92,7 @@ func TestNotificationsBothDirections(t *testing.T) {
 			st.Send(mockmcp.Notification("notifications/message", map[string]any{"level": "info", "data": "hello"}))
 			e.ReplyOn(st, map[string]any{"content": []any{}})
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.initialize("2025-06-18")
 
 		received(t, srv, "notifications/initialized", isMethod("notifications/initialized"))
@@ -115,7 +122,7 @@ func TestCancellationFromHost(t *testing.T) {
 			close(started)
 			e.Wait(nil)
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.initialize("2025-06-18")
 
 		h.send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"slow","_meta":{"progressToken":1}}}`)
@@ -146,7 +153,7 @@ func TestServerInitiatedRequestAndCancellation(t *testing.T) {
 			st.Send(mockmcp.Notification("notifications/cancelled", map[string]any{"requestId": "elicit-2"}))
 			e.ReplyOn(st, map[string]any{"content": []any{map[string]any{"type": "text", "text": string(answer.Result)}}})
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.initialize("2025-06-18")
 
 		h.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask"}}`)
@@ -179,7 +186,7 @@ func TestServerRequestDuringInitialize(t *testing.T) {
 			}
 			e.ReplyOn(st, mockmcp.InitializeResult("2025-06-18"))
 		})
-		h := startBridge(t, m, srv.TLSServer)
+		h := startBridge(t, m, srv.URL)
 		h.send(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`)
 		ping := h.request("ping")
 		h.sendMsg(&jsonrpc.Response{ID: ping.ID, Result: json.RawMessage(`{}`)})
@@ -225,7 +232,7 @@ func TestRemoteFailuresBecomeJSONRPCErrors(t *testing.T) {
 			forEachMode(t, func(t *testing.T, m mode) {
 				srv := mockmcp.New(t)
 				srv.Handle("tools/call", c.h)
-				h := startBridge(t, m, srv.TLSServer)
+				h := startBridge(t, m, srv.URL)
 				h.initialize("2025-06-18")
 				res := h.call(1, "tools/call", map[string]any{"name": "x"})
 				rpcErr := wireError(res)
@@ -239,6 +246,31 @@ func TestRemoteFailuresBecomeJSONRPCErrors(t *testing.T) {
 				}
 				if res := h.call(2, "ping", nil); res.Error != nil {
 					t.Errorf("ping after failure: %v", res.Error)
+				}
+			})
+		})
+	}
+}
+
+func TestTLSFailuresAreClassified(t *testing.T) {
+	cases := []struct {
+		name  string
+		opts  mockmcp.TLSOptions
+		class string
+	}{
+		{"untrusted root", mockmcp.TLSOptions{Leaf: mockmcp.UntrustedCA}, "tls_unknown_authority"},
+		{"hostname mismatch", mockmcp.TLSOptions{Leaf: mockmcp.WrongHost}, "tls_hostname_mismatch"},
+		{"expired", mockmcp.TLSOptions{Leaf: mockmcp.Expired}, "tls_expired"},
+		{"TLS 1.0 only", mockmcp.TLSOptions{MaxVersion: tls.VersionTLS10}, "tls_handshake"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			forEachMode(t, func(t *testing.T, m mode) {
+				srv := mockmcp.StartTLS(t, http.NotFoundHandler(), c.opts)
+				h := startBridge(t, m, srv.URL)
+				h.initializeFails()
+				if got := h.errorClass(); got != c.class {
+					t.Errorf("class = %q, want %q", got, c.class)
 				}
 			})
 		})
@@ -268,7 +300,7 @@ func TestSSEFraming(t *testing.T) {
 					}
 					e.Stream().SendRaw(raw)
 				})
-				h := startBridge(t, m, srv.TLSServer)
+				h := startBridge(t, m, srv.URL)
 				h.initialize("2025-06-18")
 				res := h.call(1, "tools/call", map[string]any{"name": "x"})
 				if res.Error != nil || string(res.Result) != `{"ok":true}` {
@@ -287,10 +319,11 @@ func TestExpiredSessionFailsAndExits(t *testing.T) {
 				if via == "GET" {
 					srv.SetGETStatus(http.StatusNotFound)
 				}
-				h := startBridge(t, m, srv.TLSServer)
+				h := startBridge(t, m, srv.URL)
 				h.initialize("2025-06-18")
 				if via == "POST" {
 					received(t, srv, "notifications/initialized", isMethod("notifications/initialized"))
+					within(t, "standalone GET stream", srv.Streams)
 					srv.Expire()
 					res := h.call(1, "tools/list", nil)
 					if res.Error == nil || !strings.Contains(res.Error.Error(), "session expired") {
@@ -309,7 +342,7 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 	t.Run("idle", func(t *testing.T) {
 		forEachMode(t, func(t *testing.T, m mode) {
 			srv := mockmcp.New(t)
-			h := startBridge(t, m, srv.TLSServer)
+			h := startBridge(t, m, srv.URL)
 			h.initialize("2025-06-18")
 			h.send(`{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`)
 			h.p.stdin.Close()
@@ -330,7 +363,7 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 				close(stalled)
 				e.Wait(nil)
 			})
-			h := startBridge(t, m, srv.TLSServer)
+			h := startBridge(t, m, srv.URL)
 			h.initialize("2025-06-18")
 			h.send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"}}`)
 			within(t, "stalled call", stalled)
@@ -350,7 +383,7 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 				close(stalled)
 				e.Wait(nil)
 			})
-			h := startBridge(t, m, srv.TLSServer)
+			h := startBridge(t, m, srv.URL)
 			h.send(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`)
 			within(t, "stalled initialize", stalled)
 			h.request("notifications/message")
@@ -382,7 +415,7 @@ func TestInvalidConfigExitsWithoutStdout(t *testing.T) {
 				if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				h := startWithArgs(t, m, dir, nil, "--config", path)
+				h := startWithArgs(t, m, dir, "--config", path)
 				if code := h.wait(); code != 1 {
 					t.Errorf("exit code = %d, want 1", code)
 				}
@@ -398,10 +431,200 @@ func TestInvalidConfigExitsWithoutStdout(t *testing.T) {
 	}
 }
 
+func TestConfigLookup(t *testing.T) {
+	requireBinary(t)
+	exeDir, home := t.TempDir(), t.TempDir()
+	exe := copyBridge(t, exeDir)
+	writeConfig := func(path, serverURL string) string {
+		if err := os.WriteFile(path, mustJSON(map[string]string{"server_url": serverURL}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	writeConfig(filepath.Join(exeDir, config.FileName), "https://127.0.0.1:1/exe-dir")
+	homeConfig := writeConfig(filepath.Join(home, config.FileName), "https://127.0.0.1:1/home")
+	flagConfig := writeConfig(filepath.Join(t.TempDir(), "flag.json"), "https://127.0.0.1:1/flag")
+	exeWithoutConfig := copyBridge(t, t.TempDir())
+
+	run := func(exe, home string, args ...string) (logs, stderr string, err error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), hangTimeout)
+		defer cancel()
+		logFile := filepath.Join(t.TempDir(), "bridge.log")
+		cmd := exec.CommandContext(ctx, exe, append([]string{"--log-file", logFile}, args...)...)
+		cmd.Env = append(os.Environ(), "HOME="+home, "USERPROFILE="+home, "HTTPS_PROXY=", "https_proxy=")
+		var errOut bytes.Buffer
+		cmd.Stderr = &errOut
+		err = cmd.Run()
+		data, _ := os.ReadFile(logFile)
+		return string(data), errOut.String(), err
+	}
+
+	for _, c := range []struct {
+		name string
+		exe  string
+		args []string
+		want []string
+	}{
+		{"next to the executable", exe, nil, []string{"server_url=https://127.0.0.1:1/exe-dir"}},
+		{"--config overrides", exe, []string{"--config", flagConfig}, []string{"server_url=https://127.0.0.1:1/flag"}},
+		{"home directory", exeWithoutConfig, nil, []string{"config=" + homeConfig + " ", "server_url=https://127.0.0.1:1/home"}},
+	} {
+		logs, stderr, err := run(c.exe, home, c.args...)
+		for _, want := range c.want {
+			if err != nil || !strings.Contains(logs, want) {
+				t.Errorf("%s: err %v, want log %q\nstderr:\n%s\nlog:\n%s", c.name, err, want, stderr, logs)
+			}
+		}
+	}
+
+	emptyHome := t.TempDir()
+	_, stderr, err := run(bridgeBin, emptyHome)
+	binDir, _ := filepath.EvalSymlinks(filepath.Dir(bridgeBin))
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 ||
+		!strings.Contains(stderr, filepath.Join(binDir, config.FileName)) || !strings.Contains(stderr, filepath.Join(emptyHome, config.FileName)) {
+		t.Errorf("no config: err %v, stderr %q; want exit 1 naming both searched paths", err, stderr)
+	}
+}
+
+func TestDataDirectory(t *testing.T) {
+	requireBinary(t)
+	bridgeIn := func(t *testing.T, exeDir string) func(args ...string) (stdout, stderr string, err error) {
+		t.Helper()
+		exe := copyBridge(t, exeDir)
+		if err := os.WriteFile(filepath.Join(exeDir, config.FileName), mustJSON(map[string]string{"server_url": "https://127.0.0.1:1/mcp"}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return func(args ...string) (string, string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), hangTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, args...)
+			cmd.Env = append(os.Environ(), "HTTPS_PROXY=", "https_proxy=")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			return stdout.String(), stderr.String(), err
+		}
+	}
+	readLog := func(t *testing.T, path string) {
+		t.Helper()
+		if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "msg=starting") {
+			t.Errorf("log %s = %q (%v), want the starting line", path, data, err)
+		}
+	}
+
+	t.Run("default log file", func(t *testing.T) {
+		exeDir := t.TempDir()
+		run := bridgeIn(t, exeDir)
+		if stdout, stderr, err := run(); err != nil || stdout != "" {
+			t.Fatalf("err %v, stdout %q, stderr %q; want a clean exit with no stdout", err, stdout, stderr)
+		}
+		dir, err := config.DataDir(exeDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs, _ := filepath.Glob(filepath.Join(exeDir, "mcp-bridge-data", "*", "logs", "mcp-bridge.log"))
+		if want := filepath.Join(dir, "logs", "mcp-bridge.log"); len(logs) != 1 || logs[0] != want {
+			t.Fatalf("log files %q, want only %q", logs, want)
+		}
+		readLog(t, logs[0])
+	})
+
+	t.Run("link at the user folder", func(t *testing.T) {
+		exeDir, target := t.TempDir(), t.TempDir()
+		run := bridgeIn(t, exeDir)
+		probe, err := config.DataDir(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(exeDir, "mcp-bridge-data", filepath.Base(probe))
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		plantLink(t, link, target)
+
+		stdout, stderr, err := run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || stdout != "" || !strings.Contains(stderr, "cannot create data directory ") || !strings.Contains(stderr, filepath.Base(probe)+": it is a link") {
+			t.Errorf("err %v, stdout %q, stderr %q; want exit 1, no stdout, and the data directory error", err, stdout, stderr)
+		}
+		if entries, err := os.ReadDir(target); err != nil || len(entries) > 0 {
+			t.Errorf("link target holds %v (%v), want it empty", entries, err)
+		}
+		if fi, err := os.Stat(target); runtime.GOOS != "windows" && (err != nil || fi.Mode().Perm() != 0o755) {
+			t.Errorf("link target mode %v (%v), want 0755 unchanged", fi.Mode(), err)
+		}
+	})
+
+	t.Run("unwritable executable directory", func(t *testing.T) {
+		exeDir := t.TempDir()
+		run := bridgeIn(t, exeDir)
+		denyWrite(t, exeDir)
+		stdout, stderr, err := run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || stdout != "" || !strings.Contains(stderr, "cannot create data directory") {
+			t.Errorf("err %v, stdout %q, stderr %q; want exit 1, no stdout, and the data directory error", err, stdout, stderr)
+		}
+
+		logFile := filepath.Join(t.TempDir(), "bridge.log")
+		if stdout, stderr, err := run("--log-file", logFile); err != nil || stdout != "" {
+			t.Errorf("with --log-file: err %v, stdout %q, stderr %q; want a clean exit with no stdout", err, stdout, stderr)
+		}
+		readLog(t, logFile)
+	})
+}
+
+func plantLink(t *testing.T, link, target string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J: %v\n%s", err, out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func copyBridge(t *testing.T, dir string) string {
+	t.Helper()
+	bin, err := os.ReadFile(bridgeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, filepath.Base(bridgeBin))
+	if err := os.WriteFile(exe, bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return exe
+}
+
+func denyWrite(t *testing.T, dir string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if err := os.WriteFile(filepath.Join(dir, "mcp-bridge-data"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+}
+
 func TestVersionFlag(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		dir := t.TempDir()
-		p := m.start(t, dir, []string{"--version"}, nil)
+		p := m.start(t, dir, []string{"--version"})
 		out := make(chan string, 1)
 		go func() {
 			data, _ := readAll(p.stdout)
@@ -428,7 +651,7 @@ func TestVersionFlag(t *testing.T) {
 func TestUsageErrors(t *testing.T) {
 	for _, args := range [][]string{{"--no-such-flag"}, {"extra"}} {
 		forEachMode(t, func(t *testing.T, m mode) {
-			p := m.start(t, t.TempDir(), args, nil)
+			p := m.start(t, t.TempDir(), args)
 			go readAll(p.stdout)
 			p.stdin.Close()
 			if code := within(t, "exit", (<-chan int)(p.exited)); code != 2 {

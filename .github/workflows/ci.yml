@@ -41,6 +41,8 @@ jobs:
   test-windows:
     name: test (windows)
     runs-on: windows-latest
+    env:
+      MCP_BRIDGE_TEST_SYSTEM_SETTINGS: "1"
     defaults:
       run:
         shell: bash

@@ -28,6 +28,8 @@ tool() {
 	echo "$bin"
 }
 
+quiet() { grep -vE '^ *(=== (RUN|PAUSE|CONT)|--- PASS)'; }
+
 windows() { CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$@"; }
 
 build_exe() {
@@ -48,9 +50,12 @@ step() {
 		[[ -z $out ]] || { echo "gofmt needed:"; echo "$out"; return 1; } ;;
 	tidy-check) "$GO" mod tidy -diff ;;
 	vet) "$GO" vet ./... ;;
+	dll-check)
+		out=$(grep -rnE --include='*.go' --exclude-dir=.tools 'NewLazyDLL\(|(syscall|windows)\.(Must)?LoadDLL|LoadLibrary\(' . || true)
+		[[ -z $out ]] || { echo "load DLLs from System32 only, with windows.NewLazySystemDLL:"; echo "$out"; return 1; } ;;
 	staticcheck) "$(tool staticcheck)" ./... ;;
-	test) "$GO" test -count=1 -shuffle=on ./... ;;
-	test-race) CGO_ENABLED=1 "$GO" test -race -count=1 -shuffle=on ./... ;;
+	test) "$GO" test -v -count=1 -shuffle=on ./... | quiet ;;
+	test-race) CGO_ENABLED=1 "$GO" test -v -race -count=1 -shuffle=on ./... | quiet ;;
 	build) build_exe "$EXE" ;;
 	repro)
 		build_exe "$EXE"
@@ -74,7 +79,7 @@ step() {
 		GOOS=windows GOARCH=amd64 "$(tool cyclonedx-gomod)" app -main cmd/mcp-bridge -licenses -json -output "$DIST/mcp-bridge.cdx.json" . ;;
 	checksums)
 		(cd "$DIST" && sha256sum mcp-bridge.exe mcp-bridge.cdx.json > SHA256SUMS && cat SHA256SUMS) ;;
-	check) for s in fmt-check tidy-check vet staticcheck vulncheck licenses; do step "$s"; done ;;
+	check) for s in fmt-check tidy-check vet dll-check staticcheck vulncheck licenses; do step "$s"; done ;;
 	dist) for s in repro vulncheck-binary sbom checksums; do step "$s"; done ;;
 	ci) for s in check test-race dist; do step "$s"; done ;;
 	*) echo "unknown step $1" >&2; return 2 ;;

@@ -1,10 +1,20 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseServerURL(t *testing.T) {
@@ -47,14 +57,7 @@ func TestParseServerURL(t *testing.T) {
 }
 
 func TestLoad(t *testing.T) {
-	write := func(t *testing.T, body string) string {
-		p := filepath.Join(t.TempDir(), "config.json")
-		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	cfg, err := Load(write(t, `{"server_url":"https://customer.example.com/mcp"}`))
+	cfg, err := Load(writeFile(t, `{"server_url":"https://customer.example.com/mcp"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,11 +76,221 @@ func TestLoad(t *testing.T) {
 		"array":         `["https://a.example/mcp"]`,
 		"null url":      `{"server_url":null}`,
 	} {
-		if _, err := Load(write(t, body)); err == nil {
+		if _, err := Load(writeFile(t, body)); err == nil {
 			t.Errorf("%s: Load succeeded, want error", name)
 		}
 	}
 	if _, err := Load(filepath.Join(t.TempDir(), "missing.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing file: err = %v, want ErrNotExist", err)
 	}
+}
+
+func TestLoadCAFile(t *testing.T) {
+	ca, caPEM := newCA(t)
+	_, otherPEM := newCA(t)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1, 2, 3}})
+	badCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1, 2, 3}})
+	load := func(t *testing.T, caFile string, bundle []byte) (Config, error) {
+		dir := t.TempDir()
+		if bundle != nil {
+			if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "certs", "ca.pem"), bundle, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfgPath := filepath.Join(dir, "config.json")
+		body := fmt.Appendf(nil, `{"server_url":"https://a.example/mcp","ca_file":%q}`, caFile)
+		if err := os.WriteFile(cfgPath, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(cfgPath)
+	}
+
+	t.Run("relative to the config directory", func(t *testing.T) {
+		cfg, err := load(t, filepath.Join("certs", "ca.pem"), append(append(append([]byte("\n"), otherPEM...), caPEM...), "\r\n"...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(cfg.CAFile()); err != nil || !filepath.IsAbs(cfg.CAFile()) {
+			t.Errorf("CAFile = %q (%v), want the absolute path of the bundle", cfg.CAFile(), err)
+		}
+		if _, err := ca.Verify(x509.VerifyOptions{Roots: cfg.RootCAs()}); err != nil {
+			t.Errorf("the bundle's CA is not trusted: %v", err)
+		}
+	})
+
+	t.Run("absent", func(t *testing.T) {
+		cfg, err := Load(writeFile(t, `{"server_url":"https://a.example/mcp"}`))
+		if err != nil || cfg.RootCAs() != nil || cfg.CAFile() != "" {
+			t.Errorf("Load = %v, %v, %q; want no pool and no ca_file", err, cfg.RootCAs(), cfg.CAFile())
+		}
+	})
+
+	if _, err := load(t, "missing.pem", nil); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing file: err = %v, want ErrNotExist", err)
+	}
+	for name, bundle := range map[string][]byte{
+		"empty":            {},
+		"whitespace":       []byte(" \n\t\r\n"),
+		"not PEM":          []byte("not a certificate"),
+		"private key":      keyPEM,
+		"key after cert":   append(append([]byte{}, caPEM...), keyPEM...),
+		"garbage after":    append(append([]byte{}, caPEM...), "trailing"...),
+		"garbage before":   append([]byte("Bag Attributes\n"), caPEM...),
+		"garbage between":  append(append(append([]byte{}, caPEM...), "junk\n"...), otherPEM...),
+		"unparsable cert":  badCertPEM,
+		"broken then good": append([]byte("-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"), caPEM...),
+	} {
+		if _, err := load(t, filepath.Join("certs", "ca.pem"), bundle); err == nil {
+			t.Errorf("%s: Load succeeded, want error", name)
+		}
+	}
+	for name, body := range map[string]string{
+		"empty path": `{"server_url":"https://a.example/mcp","ca_file":""}`,
+		"null path":  `{"server_url":"https://a.example/mcp","ca_file":null}`,
+		"not string": `{"server_url":"https://a.example/mcp","ca_file":1}`,
+	} {
+		if _, err := Load(writeFile(t, body)); err == nil {
+			t.Errorf("%s: Load succeeded, want error", name)
+		}
+	}
+}
+
+func TestFind(t *testing.T) {
+	valid := `{"server_url":"https://a.example/mcp"}`
+	write := func(t *testing.T, dir, body string) string {
+		path := filepath.Join(dir, FileName)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("executable directory first", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		want := write(t, exeDir, valid)
+		write(t, home, valid)
+		if got, err := find(exeDir, home); got != want || err != nil {
+			t.Errorf("find = %q, %v; want %q", got, err, want)
+		}
+	})
+
+	t.Run("then home", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		want := write(t, home, valid)
+		if got, err := find(exeDir, home); got != want || err != nil {
+			t.Errorf("find = %q, %v; want %q", got, err, want)
+		}
+	})
+
+	t.Run("a broken file does not fall through", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		broken := write(t, exeDir, `{"server_url":`)
+		write(t, home, valid)
+		got, err := find(exeDir, home)
+		if got != broken || err != nil {
+			t.Fatalf("find = %q, %v; want %q", got, err, broken)
+		}
+		if _, err := Load(got); err == nil {
+			t.Error("Load succeeded on a broken file")
+		}
+	})
+
+	t.Run("a dangling link does not fall through", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		link := filepath.Join(exeDir, FileName)
+		if err := os.Symlink(filepath.Join(exeDir, "missing.json"), link); err != nil {
+			t.Skipf("cannot create a symlink: %v", err)
+		}
+		write(t, home, valid)
+		if got, err := find(exeDir, home); got != link || err != nil {
+			t.Errorf("find = %q, %v; want %q", got, err, link)
+		}
+	})
+
+	t.Run("neither exists", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		_, err := find(exeDir, home)
+		if err == nil || !strings.Contains(err.Error(), filepath.Join(exeDir, FileName)) || !strings.Contains(err.Error(), filepath.Join(home, FileName)) {
+			t.Errorf("find error = %v, want both searched paths", err)
+		}
+	})
+}
+
+func TestDataDir(t *testing.T) {
+	exeDir := t.TempDir()
+	want := filepath.Join(exeDir, "mcp-bridge-data", currentUserID(t))
+	if dir, err := DataDir(exeDir); dir != want || err != nil {
+		t.Fatalf("DataDir = %q, %v; want %q", dir, err, want)
+	}
+	checkPrivate(t, want)
+
+	loosen(t, want)
+	if dir, err := DataDir(exeDir); dir != want || err != nil {
+		t.Fatalf("second DataDir = %q, %v; want %q", dir, err, want)
+	}
+	checkPrivate(t, want)
+}
+
+func TestDataDirRefusesLinks(t *testing.T) {
+	for kind, plant := range linkKinds {
+		t.Run(kind, func(t *testing.T) {
+			exeDir, target := t.TempDir(), t.TempDir()
+			loosen(t, target)
+			link := filepath.Join(exeDir, "mcp-bridge-data", currentUserID(t))
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			plant(t, link, target)
+			if dir, err := DataDir(exeDir); err == nil || !strings.Contains(err.Error(), "cannot create data directory "+link) {
+				t.Errorf("DataDir = %q, %v; want the data directory error", dir, err)
+			}
+			checkLoose(t, target)
+		})
+	}
+}
+
+func TestDataDirUnwritable(t *testing.T) {
+	exeDir := t.TempDir()
+	denyWrite(t, exeDir)
+	if dir, err := DataDir(exeDir); err == nil {
+		t.Errorf("DataDir = %q, want an error", dir)
+	}
+}
+
+func writeFile(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func newCA(t *testing.T) (*x509.Certificate, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "config test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }

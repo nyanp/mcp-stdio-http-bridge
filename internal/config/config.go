@@ -3,10 +3,13 @@ package config
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,47 +17,106 @@ import (
 	"strings"
 )
 
-var appDir = filepath.Join("ExampleCo", "McpBridge")
+const FileName = "mcp-bridge-config.json"
 
-// DefaultPath returns the per-user config path if that file exists, and the
-// machine-wide path otherwise.
-func DefaultPath() string {
-	user := filepath.Join(localAppData(), appDir, "config.json")
-	if _, err := os.Stat(user); err == nil {
-		return user
+// ExeDir returns the directory of the running executable, with symlinks
+// resolved.
+func ExeDir() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
 	}
-	if pd := os.Getenv("ProgramData"); pd != "" {
-		return filepath.Join(pd, appDir, "config.json")
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return "", err
 	}
-	return user
+	return filepath.Dir(exe), nil
 }
 
-// DefaultLogPath returns the per-user log file path.
-func DefaultLogPath() string {
-	return filepath.Join(localAppData(), appDir, "logs", "mcp-bridge.log")
+// DefaultPath returns the config file to read when no path is given: FileName
+// in the executable's directory if it exists, and otherwise FileName in the
+// user's home directory. A file that exists but cannot be read still wins, so
+// Load reports it instead of the bridge reading another file. So does a
+// symlink whose target is missing.
+func DefaultPath() (string, error) {
+	exeDir, _ := ExeDir()
+	home, _ := os.UserHomeDir()
+	return find(exeDir, home)
 }
 
-func localAppData() string {
-	if d := os.Getenv("LOCALAPPDATA"); d != "" {
-		return d
+func find(exeDir, home string) (string, error) {
+	var searched []string
+	for _, dir := range []string{exeDir, home} {
+		if dir == "" {
+			continue
+		}
+		path := filepath.Join(dir, FileName)
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			return path, nil
+		}
+		searched = append(searched, path)
 	}
-	if d, err := os.UserConfigDir(); err == nil {
-		return d
+	return "", fmt.Errorf("no config file: searched %s", strings.Join(searched, " and "))
+}
+
+// DataDir returns <exe dir>/mcp-bridge-data/<user id>/, creating it with
+// access restricted to the current user. The user id is the current user's
+// SID on Windows and the numeric uid elsewhere. Every call restricts the
+// directory again, even when it already exists. It refuses a directory that
+// is a link or junction, or that another user owns, before it changes any
+// permissions.
+func DataDir(exeDir string) (string, error) {
+	id, err := userID()
+	if err != nil {
+		return "", fmt.Errorf("cannot create data directory in %s: current user: %w", exeDir, err)
 	}
-	return "."
+	dir := filepath.Join(exeDir, "mcp-bridge-data", id)
+	if err := makeUserDir(dir); err != nil {
+		return "", fmt.Errorf("cannot create data directory %s: %w", dir, err)
+	}
+	return dir, nil
+}
+
+func makeUserDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Type() != fs.ModeDir {
+		return errors.New("it is a link, not a directory")
+	}
+	if err := checkOwner(dir, fi); err != nil {
+		return err
+	}
+	return restrictToUser(dir)
 }
 
 type Config struct {
 	serverURL *url.URL
+	caFile    string
+	rootCAs   *x509.CertPool
 }
 
 // ServerURL returns the validated server URL.
 func (c Config) ServerURL() *url.URL { return c.serverURL }
 
+// CAFile returns the path of the ca_file bundle, or "" when the config has
+// none.
+func (c Config) CAFile() string { return c.caFile }
+
+// RootCAs returns the operating system's trust store plus the certificates in
+// ca_file, or nil when the config has no ca_file.
+func (c Config) RootCAs() *x509.CertPool { return c.rootCAs }
+
 // Load reads and validates the JSON configuration at path. Keys must match
 // exactly, because encoding/json would otherwise accept "SERVER_URL" for
 // "server_url". Unknown keys, trailing data, and invalid server URLs are
-// errors.
+// errors. A relative ca_file is relative to the config file's directory.
 func Load(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -69,11 +131,19 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: trailing data after JSON object", path)
 	}
 	var serverURL string
+	var caFile *string
 	for key, raw := range fields {
 		switch key {
 		case "server_url":
 			if err := json.Unmarshal(raw, &serverURL); err != nil {
 				return Config{}, fmt.Errorf("%s: server_url: %w", path, err)
+			}
+		case "ca_file":
+			if err := json.Unmarshal(raw, &caFile); err != nil {
+				return Config{}, fmt.Errorf("%s: ca_file: %w", path, err)
+			}
+			if caFile == nil || *caFile == "" {
+				return Config{}, fmt.Errorf("%s: ca_file must be a file path", path)
 			}
 		default:
 			return Config{}, fmt.Errorf("%s: unknown key %q", path, key)
@@ -83,7 +153,48 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("%s: server_url: %w", path, err)
 	}
-	return Config{serverURL: u}, nil
+	cfg := Config{serverURL: u}
+	if caFile != nil {
+		cfg.caFile = *caFile
+		if !filepath.IsAbs(cfg.caFile) {
+			cfg.caFile = filepath.Join(filepath.Dir(path), cfg.caFile)
+		}
+		if cfg.rootCAs, err = loadRootCAs(cfg.caFile); err != nil {
+			return Config{}, fmt.Errorf("%s: ca_file: %w", path, err)
+		}
+	}
+	return cfg, nil
+}
+
+var pemBegin = []byte("-----BEGIN ")
+
+func loadRootCAs(path string) (*x509.CertPool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		pool = x509.NewCertPool()
+	}
+	rest := bytes.TrimSpace(data)
+	if len(rest) == 0 {
+		return nil, fmt.Errorf("%s: no certificates", path)
+	}
+	for n := 1; len(rest) > 0; n++ {
+		block, next := pem.Decode(rest)
+		if block == nil || !bytes.HasPrefix(rest, pemBegin) || bytes.Count(rest[:len(rest)-len(next)], pemBegin) != 1 ||
+			block.Type != "CERTIFICATE" || len(block.Headers) > 0 {
+			return nil, fmt.Errorf("%s: block %d is not a PEM CERTIFICATE block", path, n)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("%s: certificate %d: %w", path, n, err)
+		}
+		pool.AddCert(cert)
+		rest = bytes.TrimSpace(next)
+	}
+	return pool, nil
 }
 
 // ErrInvalidServerURL is wrapped by every ParseServerURL failure.

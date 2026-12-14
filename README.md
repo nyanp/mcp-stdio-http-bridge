@@ -11,34 +11,40 @@ It is an unauthenticated proof of concept.
 ```sh
 scripts/ci.sh build        # dist/mcp-bridge.exe for windows/amd64
 scripts/ci.sh test         # unit and integration tests
-scripts/ci.sh check        # gofmt, go mod tidy, vet, staticcheck, govulncheck, licenses
+scripts/ci.sh check        # gofmt, go mod tidy, vet, System32-only DLL loads, staticcheck, govulncheck, licenses
 scripts/ci.sh test-race    # needs a C compiler, for example CC="zig cc"
 scripts/ci.sh dist         # reproducible build, binary govulncheck, CycloneDX SBOM, SHA256SUMS
 ```
 
-Add the binary to `claude_desktop_config.json`:
+Put `mcp-bridge.exe` in a folder you can write to, and add it to `claude_desktop_config.json`:
 
 ```json
-{"mcpServers": {"my-product": {"command": "C:\\Program Files\\ExampleCo\\McpBridge\\mcp-bridge.exe"}}}
+{"mcpServers": {"my-product": {"command": "C:\\Users\\you\\mcp-bridge\\mcp-bridge.exe"}}}
 ```
+
+Logs and other data go to `mcp-bridge-data\<user SID>\` in the executable's folder, and only that user can open them. The bridge exits with an error if it cannot create that folder.
 
 Flags:
 
 - `--config PATH` reads this config file.
-- `--log-file PATH` writes logs here. The default is `%LocalAppData%\ExampleCo\McpBridge\logs\mcp-bridge.log`.
+- `--log-file PATH` writes logs here. The default is `mcp-bridge-data\<user SID>\logs\mcp-bridge.log` in the executable's folder.
 - `--debug` logs the method and ID of each message. It never logs parameters or results.
 - `--version` prints the version, commit, build time, Go version, and tested MCP protocol versions.
 
 stdout carries only MCP messages. The bridge exits with 0 when stdin closes, 1 on a config or fatal remote error, and 2 on bad arguments.
 
-The integration tests drive the bridge over stdio in two ways: the built binary as a child process, and `app.Run` in the test process. Both talk to `integration/mockmcp`, a scripted HTTPS server with a test CA. The binary trusts that CA through `SSL_CERT_FILE`, which Go reads only on Unix, so Windows runs only the in-process tests.
+The integration tests drive the bridge over stdio in two ways: the built binary as a child process, and `app.Run` in the test process. Both talk to `integration/mockmcp`, a scripted HTTPS server with a test CA. The in-process bridge trusts that CA through `ca_file`. The binary trusts it through the system store: `SSL_CERT_FILE` on Unix, and on Windows the machine root store. The tests change that store, and the user's proxy settings, only when `MCP_BRIDGE_TEST_SYSTEM_SETTINGS=1`, which the Windows CI job sets.
 
 ## Config
 
-The bridge reads `%LocalAppData%\ExampleCo\McpBridge\config.json`. If that file does not exist, it reads `%ProgramData%\ExampleCo\McpBridge\config.json`. `ExampleCo` is a placeholder for the company name.
+Without `--config`, the bridge reads `mcp-bridge-config.json` from the executable's directory, or else from the user's home directory. The first file that exists must be valid.
 
 ```json
-{"server_url": "https://customer.example.com/mcp"}
+{"server_url": "https://customer.example.com/mcp", "ca_file": "corporate-ca.pem"}
 ```
 
 `server_url` must be an absolute `https` URL. It can have a port from 1 to 65535 and a path. It cannot have user info, a query, or a fragment. Keys must match exactly, and the bridge rejects unknown keys.
+
+`ca_file` is optional. It names a PEM file of CA certificates that the bridge trusts in addition to the Windows certificate store. A relative path is relative to the config file. The file must contain only `CERTIFICATE` blocks.
+
+The bridge uses `HTTPS_PROXY` and `NO_PROXY` if `HTTPS_PROXY` is set, and otherwise the Windows proxy settings, including PAC files. It does not support NTLM or Kerberos proxy authentication.

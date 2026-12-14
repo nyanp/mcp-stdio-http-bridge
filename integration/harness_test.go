@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sync"
@@ -22,27 +25,42 @@ import (
 
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/app"
-	"github.com/nyanp/mcp-stdio-http-bridge/internal/bridge"
 )
 
-const hangTimeout = 10 * time.Second
+const (
+	hangTimeout       = 10 * time.Second
+	systemSettingsEnv = "MCP_BRIDGE_TEST_SYSTEM_SETTINGS"
+)
 
-var bridgeBin string
+var bridgeBin, caFile string
 
 func TestMain(m *testing.M) {
 	code := func() int {
-		if runtime.GOOS != "windows" {
-			dir, err := os.MkdirTemp("", "mcp-bridge-test")
+		dir, err := os.MkdirTemp("", "mcp-bridge-test")
+		if err != nil {
+			panic(err)
+		}
+		defer os.RemoveAll(dir)
+		bridgeBin = filepath.Join(dir, "mcp-bridge")
+		if runtime.GOOS == "windows" {
+			bridgeBin += ".exe"
+		}
+		build := exec.Command("go", "build", "-o", bridgeBin, "../cmd/mcp-bridge")
+		build.Stderr = os.Stderr
+		if err := build.Run(); err != nil {
+			panic(err)
+		}
+		caFile = filepath.Join(dir, "ca.pem")
+		if err := os.WriteFile(caFile, mockmcp.CAPEM(), 0o600); err != nil {
+			panic(err)
+		}
+		if runtime.GOOS == "windows" && binaryRuns() {
+			remove, err := addToWindowsRootStore(caFile)
 			if err != nil {
-				panic(err)
+				fmt.Fprintln(os.Stderr, err)
+				return 1
 			}
-			defer os.RemoveAll(dir)
-			bridgeBin = filepath.Join(dir, "mcp-bridge")
-			build := exec.Command("go", "build", "-o", bridgeBin, "../cmd/mcp-bridge")
-			build.Stderr = os.Stderr
-			if err := build.Run(); err != nil {
-				panic(err)
-			}
+			defer remove()
 		}
 		return m.Run()
 	}()
@@ -55,26 +73,50 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-type mode struct {
-	name  string
-	start func(t *testing.T, dir string, args []string, srv *mockmcp.TLSServer) *process
+func addToWindowsRootStore(caFile string) (remove func(), err error) {
+	block, _ := pem.Decode(mockmcp.CAPEM())
+	thumbprint := fmt.Sprintf("%x", sha1.Sum(block.Bytes))
+	if out, err := exec.Command("certutil", "-addstore", "-f", "Root", caFile).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("certutil -addstore Root: %v\n%s", err, out)
+	}
+	return func() {
+		if out, err := exec.Command("certutil", "-delstore", "Root", thumbprint).CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "certutil -delstore Root %s: %v\n%s", thumbprint, err, out)
+		}
+	}, nil
 }
 
-// Windows has no SSL_CERT_FILE, so the binary cannot trust the test CA there,
-// and only the in-process mode runs.
+func binaryRuns() bool {
+	return runtime.GOOS != "windows" || os.Getenv(systemSettingsEnv) == "1"
+}
+
+func requireBinary(t *testing.T) {
+	t.Helper()
+	if !binaryRuns() {
+		t.Skip("on Windows the binary trusts the test CA only through the system root store; set " + systemSettingsEnv + "=1 to let the tests change it")
+	}
+}
+
+type mode struct {
+	name   string
+	caFile bool
+	start  func(t *testing.T, dir string, args []string) *process
+}
+
 var modes = []mode{
-	{"binary", startBinary},
-	{"inprocess", startInProcess},
+	binary(),
+	{name: "inprocess", caFile: true, start: startInProcess},
+}
+
+func binary(env ...string) mode {
+	return mode{name: "binary", start: func(t *testing.T, dir string, args []string) *process {
+		return startBinary(t, dir, args, env)
+	}}
 }
 
 func forEachMode(t *testing.T, f func(t *testing.T, m mode)) {
 	for _, m := range modes {
-		t.Run(m.name, func(t *testing.T) {
-			if m.name == "binary" && bridgeBin == "" {
-				t.Skip("the binary cannot trust the test CA on Windows")
-			}
-			f(t, m)
-		})
+		t.Run(m.name, func(t *testing.T) { f(t, m) })
 	}
 }
 
@@ -85,18 +127,14 @@ type process struct {
 	exited chan int
 }
 
-func startBinary(t *testing.T, dir string, args []string, srv *mockmcp.TLSServer) *process {
-	caFile := filepath.Join(dir, "ca.pem")
-	if srv != nil {
-		if err := os.WriteFile(caFile, srv.CAPEM, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+func startBinary(t *testing.T, dir string, args, env []string) *process {
+	requireBinary(t)
 	cmd := exec.Command(bridgeBin, args...)
 	cmd.Env = append(os.Environ(),
 		"SSL_CERT_FILE="+caFile,
-		"HOME="+dir, "XDG_CONFIG_HOME="+dir, "LOCALAPPDATA="+dir, "ProgramData="+dir,
+		"HOME="+dir, "USERPROFILE="+dir,
 		"HTTPS_PROXY=", "https_proxy=", "NO_PROXY=", "no_proxy=")
+	cmd.Env = append(cmd.Env, env...)
 	p := &process{stderr: &syncBuffer{}, exited: make(chan int, 1)}
 	cmd.Stderr = p.stderr
 	var err error
@@ -125,16 +163,12 @@ func startBinary(t *testing.T, dir string, args []string, srv *mockmcp.TLSServer
 	return p
 }
 
-func startInProcess(t *testing.T, dir string, args []string, srv *mockmcp.TLSServer) *process {
+func startInProcess(t *testing.T, dir string, args []string) *process {
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
 	p := &process{stdin: stdinW, stdout: stdoutR, stderr: &syncBuffer{}, exited: make(chan int, 1)}
-	std := app.IO{Stdin: stdinR, Stdout: stdoutW, Stderr: p.stderr}
-	if srv != nil {
-		std.HTTPClient = bridge.NewHTTPClient(srv.RootCAs)
-	}
 	go func() {
-		code := app.Run(context.Background(), args, std)
+		code := app.Run(context.Background(), args, app.IO{Stdin: stdinR, Stdout: stdoutW, Stderr: p.stderr})
 		stdoutW.Close()
 		stdinR.Close()
 		p.exited <- code
@@ -154,23 +188,30 @@ type host struct {
 	exitCode  *int
 }
 
-func startBridge(t *testing.T, m mode, srv *mockmcp.TLSServer) *host {
+func startBridge(t *testing.T, m mode, serverURL string) *host {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(cfg, fmt.Appendf(nil, `{"server_url":%q}`, srv.URL), 0o600); err != nil {
+	cfg := map[string]string{"server_url": serverURL}
+	if m.caFile {
+		if err := os.WriteFile(filepath.Join(dir, "ca.pem"), mockmcp.CAPEM(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg["ca_file"] = "ca.pem"
+	}
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, mustJSON(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return startWithArgs(t, m, dir, srv, "--config", cfg)
+	return startWithArgs(t, m, dir, "--config", path)
 }
 
-func startWithArgs(t *testing.T, m mode, dir string, srv *mockmcp.TLSServer, args ...string) *host {
+func startWithArgs(t *testing.T, m mode, dir string, args ...string) *host {
 	t.Helper()
 	logFile := filepath.Join(dir, "logs", "bridge.log")
 	args = append([]string{"--log-file", logFile, "--debug"}, args...)
 	h := &host{
 		t:        t,
-		p:        m.start(t, dir, args, srv),
+		p:        m.start(t, dir, args),
 		logFile:  logFile,
 		msgs:     make(chan jsonrpc.Message, 4096),
 		readDone: make(chan struct{}),
@@ -279,16 +320,47 @@ func (h *host) call(id any, method string, params any) *jsonrpc.Response {
 
 func (h *host) initialize(version string) *jsonrpc.Response {
 	h.t.Helper()
-	res := h.call(0, "initialize", map[string]any{
-		"protocolVersion": version,
-		"clientInfo":      map[string]any{"name": "claude-ai", "version": "0.1.0"},
-		"capabilities":    map[string]any{"elicitation": map[string]any{}, "roots": map[string]any{"listChanged": true}},
-	})
+	res := h.call(0, "initialize", initializeParams(version))
 	if res.Error != nil {
 		h.t.Fatalf("initialize: %v", res.Error)
 	}
 	h.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	return res
+}
+
+func (h *host) initializeFails() {
+	h.t.Helper()
+	res := h.call(0, "initialize", initializeParams("2025-06-18"))
+	if e := wireError(res); e == nil || e.Code != jsonrpc.CodeInternalError {
+		h.t.Fatalf("initialize = %s %v, want a -32603 error", res.Result, res.Error)
+	}
+}
+
+func initializeParams(version string) map[string]any {
+	return map[string]any{
+		"protocolVersion": version,
+		"clientInfo":      map[string]any{"name": "claude-ai", "version": "0.1.0"},
+		"capabilities":    map[string]any{"elicitation": map[string]any{}, "roots": map[string]any{"listChanged": true}},
+	}
+}
+
+func (h *host) logText() string {
+	h.t.Helper()
+	data, err := os.ReadFile(h.logFile)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(data)
+}
+
+var logClass = regexp.MustCompile(`\bclass=(\S+)`)
+
+func (h *host) errorClass() string {
+	h.t.Helper()
+	if m := logClass.FindStringSubmatch(h.logText()); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 func (h *host) wait() int {

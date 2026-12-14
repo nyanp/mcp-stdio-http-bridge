@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -35,6 +36,12 @@ const (
 // ErrSessionExpired reports that the remote server answered 404 for an
 // established session. The MCP client must start a new session.
 var ErrSessionExpired = errors.New("remote MCP session expired")
+
+// ErrProxyAuthRequired reports that the proxy answered CONNECT with 407. The
+// bridge sends only Basic credentials, from the proxy URL.
+var ErrProxyAuthRequired = errors.New("proxy authentication required")
+
+var errProxyConnect = errors.New("proxy CONNECT failed")
 
 // Remote is an mcp.Connection to a Streamable HTTP MCP endpoint.
 type Remote struct {
@@ -65,26 +72,47 @@ type Remote struct {
 var _ mcp.Connection = (*Remote)(nil)
 
 // NewHTTPClient returns the client the bridge uses for the remote server. It
-// trusts rootCAs, or the operating system's trust store when rootCAs is nil.
-// It bounds connection setup but not response time, because a tool call's SSE
+// connects through proxyURL, or directly when proxyURL is nil. It trusts
+// rootCAs, or the operating system's trust store when rootCAs is nil. It
+// bounds connection setup but not response time, because a tool call's SSE
 // response stays open until the tool finishes. It refuses redirects so
-// requests reach only the configured URL.
-func NewHTTPClient(rootCAs *x509.CertPool) *http.Client {
+// requests reach only the configured URL. Its errors from the proxy's
+// CONNECT exchange and from TLS handshakes carry sentinels that classify
+// matches.
+func NewHTTPClient(proxyURL *url.URL, rootCAs *x509.CertPool) *http.Client {
+	var proxy func(*http.Request) (*url.URL, error)
+	if proxyURL != nil {
+		proxy = http.ProxyURL(proxyURL)
+	}
 	return &http.Client{
-		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs},
-			TLSHandshakeTimeout:   10 * time.Second,
-			IdleConnTimeout:       90 * time.Second,
-			MaxIdleConnsPerHost:   8,
-			ExpectContinueTimeout: time.Second,
-			ForceAttemptHTTP2:     true,
+		Transport: &tracedTransport{
+			Transport: &http.Transport{
+				Proxy:                  proxy,
+				OnProxyConnectResponse: checkProxyConnect,
+				DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs},
+				TLSHandshakeTimeout:    10 * time.Second,
+				IdleConnTimeout:        90 * time.Second,
+				MaxIdleConnsPerHost:    8,
+				ExpectContinueTimeout:  time.Second,
+				ForceAttemptHTTP2:      true,
+			},
+			proxy: proxyURL,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("redirects are not allowed")
 		},
 	}
+}
+
+func checkProxyConnect(_ context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return nil
+	case http.StatusProxyAuthRequired:
+		return ErrProxyAuthRequired
+	}
+	return fmt.Errorf("%w: HTTP %d", errProxyConnect, resp.StatusCode)
 }
 
 func NewRemote(url string, client *http.Client, log *slog.Logger) *Remote {
@@ -177,6 +205,8 @@ func (r *Remote) Write(_ context.Context, msg jsonrpc.Message) error {
 
 // Close delivers pending notifications and responses, ends the remote
 // session with DELETE, stops all streams, and waits for every goroutine.
+// It returns the fatal error that ended the connection, if there was one,
+// including one that happened while Close delivered pending messages.
 func (r *Remote) Close() error {
 	r.closeOnce.Do(func() {
 		r.mu.Lock()
@@ -190,7 +220,7 @@ func (r *Remote) Close() error {
 			if err == nil {
 				r.setHeaders(req)
 				if resp, err := r.client.Do(req); err != nil {
-					r.log.Warn("delete session failed", "err", err)
+					r.log.Warn("delete session failed", "err", err, classAttr(err))
 				} else {
 					resp.Body.Close()
 				}
@@ -201,6 +231,9 @@ func (r *Remote) Close() error {
 		r.goroutines.Wait()
 		r.client.CloseIdleConnections()
 	})
+	if isClosed(r.failed) {
+		return r.failErr
+	}
 	return nil
 }
 
@@ -240,7 +273,7 @@ func (r *Remote) setHeaders(req *http.Request) {
 
 func (r *Remote) fail(err error) {
 	r.failOnce.Do(func() {
-		r.log.Error("remote connection failed", "err", err)
+		r.log.Error("remote connection failed", "err", err, classAttr(err))
 		r.failErr = err
 		close(r.failed)
 	})
@@ -258,16 +291,20 @@ func (r *Remote) post(msg jsonrpc.Message, call *jsonrpc.Request, accepted func(
 	if err == nil || r.ctx.Err() != nil {
 		return
 	}
-	r.log.Warn("remote request failed", "msg", describe(msg), "err", err)
+	r.log.Warn("remote request failed", "msg", describe(msg), "err", err, classAttr(err))
 	if call != nil {
 		r.deliver(&jsonrpc.Response{ID: call.ID, Error: &jsonrpc.Error{
 			Code:    jsonrpc.CodeInternalError,
 			Message: "mcp-bridge: remote request failed: " + err.Error(),
 		}})
 	}
-	if errors.Is(err, ErrSessionExpired) {
+	if fatal(err) {
 		r.fail(err)
 	}
+}
+
+func fatal(err error) bool {
+	return errors.Is(err, ErrSessionExpired) || errors.Is(err, ErrProxyAuthRequired)
 }
 
 func (r *Remote) doPost(msg jsonrpc.Message, call *jsonrpc.Request, accepted func()) error {
@@ -384,11 +421,11 @@ func (r *Remote) startStandaloneStream() {
 		if r.ctx.Err() != nil || err == nil {
 			return
 		}
-		if errors.Is(err, ErrSessionExpired) {
+		if fatal(err) {
 			r.fail(err)
 			return
 		}
-		r.log.Warn("standalone SSE stream ended; server-initiated notifications outside a request are no longer received", "err", err)
+		r.log.Warn("standalone SSE stream ended; server-initiated notifications outside a request are no longer received", "err", err, classAttr(err))
 	}()
 }
 
