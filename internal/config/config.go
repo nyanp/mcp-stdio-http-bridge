@@ -36,7 +36,8 @@ func ExeDir() (string, error) {
 // DefaultPath returns the config file to read when no path is given: FileName
 // in the executable's directory if it exists, and otherwise FileName in the
 // user's home directory. A file that exists but cannot be read still wins, so
-// Load reports it instead of the bridge reading another file.
+// Load reports it instead of the bridge reading another file. So does a
+// symlink whose target is missing.
 func DefaultPath() (string, error) {
 	exeDir, _ := ExeDir()
 	home, _ := os.UserHomeDir()
@@ -50,7 +51,7 @@ func find(exeDir, home string) (string, error) {
 			continue
 		}
 		path := filepath.Join(dir, FileName)
-		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 			return path, nil
 		}
 		searched = append(searched, path)

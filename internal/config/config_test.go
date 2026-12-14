@@ -198,6 +198,18 @@ func TestFind(t *testing.T) {
 		}
 	})
 
+	t.Run("a dangling link does not fall through", func(t *testing.T) {
+		exeDir, home := t.TempDir(), t.TempDir()
+		link := filepath.Join(exeDir, FileName)
+		if err := os.Symlink(filepath.Join(exeDir, "missing.json"), link); err != nil {
+			t.Skipf("cannot create a symlink: %v", err)
+		}
+		write(t, home, valid)
+		if got, err := find(exeDir, home); got != link || err != nil {
+			t.Errorf("find = %q, %v; want %q", got, err, link)
+		}
+	})
+
 	t.Run("neither exists", func(t *testing.T) {
 		exeDir, home := t.TempDir(), t.TempDir()
 		_, err := find(exeDir, home)
