@@ -66,6 +66,8 @@ func TestWindowsRoute(t *testing.T) {
 		{"bypass other host", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "example.com;other.example.com"}}, "windows-static", "http://p:1"},
 		{"bypass IP glob", "https://10.1.2.3/mcp", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "10.*"}}, "windows-static", ""},
 		{"bypass with scheme", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "https://mcp.example.com"}}, "windows-static", ""},
+		{"bypass with http scheme", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "http://mcp.example.com"}}, "windows-static", "http://p:1"},
+		{"bypass with scheme is case-insensitive", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "HTTPS://*.example.com"}}, "windows-static", ""},
 		{"bypass with matching port", "https://mcp.example.com:8443/mcp", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "*.example.com:8443"}}, "windows-static", ""},
 		{"bypass with default port", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "*.example.com:443"}}, "windows-static", ""},
 		{"bypass with other port", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "*.example.com:8443"}}, "windows-static", "http://p:1"},

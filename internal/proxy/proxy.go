@@ -149,7 +149,10 @@ func bypassed(list string, target *url.URL) bool {
 			}
 			continue
 		}
-		if _, rest, ok := strings.Cut(entry, "://"); ok {
+		if scheme, rest, ok := strings.Cut(entry, "://"); ok {
+			if scheme != "https" {
+				continue
+			}
 			entry = rest
 		}
 		pattern, entryPort := strings.Trim(entry, "[]"), ""
