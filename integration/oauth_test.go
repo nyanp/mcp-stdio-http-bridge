@@ -1,0 +1,652 @@
+package integration
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
+	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockoauth"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/app"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/tokenstore"
+)
+
+type authEnv struct {
+	t       *testing.T
+	mcp     *mockmcp.Server
+	as      *mockoauth.Server
+	dir     string
+	cfg     string
+	authDir string
+	browser *browser
+}
+
+func newAuthEnv(t *testing.T, config map[string]string) *authEnv {
+	t.Helper()
+	srv := mockmcp.New(t)
+	as := mockoauth.New(t, srv.URL)
+	srv.Wrap(as.Protect)
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(mockmcp.CAPEM())
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), mockmcp.CAPEM(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]string{"server_url": srv.URL, "ca_file": "ca.pem"}
+	for k, v := range config {
+		fields[k] = v
+	}
+	cfg := filepath.Join(dir, "config.json")
+	data, _ := json.Marshal(fields)
+	if err := os.WriteFile(cfg, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &authEnv{
+		t: t, mcp: srv, as: as, dir: dir, cfg: cfg,
+		authDir: filepath.Join(dir, "auth"),
+		browser: newBrowser(t, roots),
+	}
+}
+
+func (e *authEnv) start(args ...string) *host {
+	e.t.Helper()
+	m := mode{name: "inprocess", start: func(_ *testing.T, _ string, args []string) *process {
+		return runApp(args, app.IO{OpenBrowser: e.browser.open, AuthDir: e.authDir})
+	}}
+	return startWithArgs(e.t, m, e.dir, append([]string{"--config", e.cfg}, args...)...)
+}
+
+func (e *authEnv) ready(h *host) {
+	e.t.Helper()
+	h.initialize("2025-06-18")
+	within(e.t, "standalone GET stream", e.mcp.Streams)
+	received(e.t, e.mcp, "notifications/initialized", isMethod("notifications/initialized"))
+	for {
+		select {
+		case <-e.as.Unauthorized:
+		default:
+			return
+		}
+	}
+}
+
+func (e *authEnv) wantBrowsers(n int) []url.Values {
+	e.t.Helper()
+	opened := e.browser.opened()
+	if len(opened) != n {
+		e.t.Fatalf("browser opened %d times, want %d", len(opened), n)
+	}
+	var queries []url.Values
+	for _, raw := range opened {
+		u, err := url.Parse(raw)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if got := u.Scheme + "://" + u.Host + u.Path; got != e.as.Issuer+"/authorize" {
+			e.t.Errorf("browser opened %s, want the authorization endpoint", got)
+		}
+		queries = append(queries, u.Query())
+	}
+	return queries
+}
+
+func (h *host) stop() {
+	h.t.Helper()
+	h.p.stdin.Close()
+	if code := h.wait(); code != 0 {
+		h.t.Errorf("exit code = %d, want 0", code)
+	}
+}
+
+func (h *host) callOK(id any, method string) {
+	h.t.Helper()
+	if res := h.call(id, method, nil); res.Error != nil {
+		h.t.Fatalf("%s: %v", method, res.Error)
+	}
+}
+
+func (h *host) callErr(id any, method string, params any, want ...string) {
+	h.t.Helper()
+	res := h.call(id, method, params)
+	rpcErr := wireError(res)
+	if rpcErr == nil {
+		h.t.Fatalf("%s succeeded, want an error", method)
+	}
+	for _, w := range want {
+		if !strings.Contains(rpcErr.Message, w) {
+			h.t.Errorf("%s error = %q, want it to mention %q", method, rpcErr.Message, w)
+		}
+	}
+}
+
+func initParams() map[string]any {
+	return map[string]any{
+		"protocolVersion": "2025-06-18",
+		"clientInfo":      map[string]any{"name": "claude-ai", "version": "0.1.0"},
+		"capabilities":    map[string]any{},
+	}
+}
+
+type browser struct {
+	client *http.Client
+	done   chan struct{}
+	wg     sync.WaitGroup
+
+	mu   sync.Mutex
+	urls []string
+	hold chan struct{}
+}
+
+func newBrowser(t *testing.T, roots *x509.CertPool) *browser {
+	b := &browser{
+		client: &http.Client{
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		done: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		close(b.done)
+		b.wg.Wait()
+	})
+	return b
+}
+
+func (b *browser) open(rawURL string) error {
+	b.mu.Lock()
+	b.urls = append(b.urls, rawURL)
+	hold := b.hold
+	b.mu.Unlock()
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		if hold != nil {
+			select {
+			case <-hold:
+			case <-b.done:
+				return
+			}
+		}
+		resp, err := b.client.Get(rawURL)
+		if err != nil {
+			return
+		}
+		resp.Body.Close()
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if resp, err := b.client.Get(loc); err == nil {
+				resp.Body.Close()
+			}
+		}
+	}()
+	return nil
+}
+
+func (b *browser) holdNext() (release func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.hold = make(chan struct{})
+	return sync.OnceFunc(func() { close(b.hold) })
+}
+
+func (b *browser) opened() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.urls...)
+}
+
+func TestOAuthFirstSignIn(t *testing.T) {
+	for _, wellKnown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("well-known=%v", wellKnown), func(t *testing.T) {
+			e := newAuthEnv(t, nil)
+			if wellKnown {
+				e.as.OmitResourceMetadataURL()
+			}
+			e.mcp.Handle("tools/call", func(ex *mockmcp.Exchange) { ex.Reply(map[string]any{"content": []any{}}) })
+			h := e.start()
+			e.ready(h)
+			h.callOK(1, "tools/call")
+
+			q := e.wantBrowsers(1)[0]
+			for k, want := range map[string]string{
+				"response_type":         "code",
+				"code_challenge_method": "S256",
+				"resource":              e.mcp.URL,
+				"scope":                 "mcp:tools offline_access",
+				"prompt":                "consent",
+			} {
+				if got := q.Get(k); got != want {
+					t.Errorf("authorize %s = %q, want %q", k, got, want)
+				}
+			}
+			if r := q.Get("redirect_uri"); !strings.HasPrefix(r, "http://127.0.0.1:") || !strings.HasSuffix(r, "/oauth/callback") {
+				t.Errorf("redirect_uri = %q, want http://127.0.0.1:{port}/oauth/callback", r)
+			}
+			if st := e.as.Stats(); st.Registrations != 1 || st.CodeExchanges != 1 {
+				t.Errorf("stats = %+v, want one registration and one code exchange", st)
+			}
+		})
+	}
+}
+
+func TestOAuthReconnectsWithSavedToken(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	h := e.start()
+	h.initialize("2025-06-18")
+	h.stop()
+	before := e.as.Stats()
+
+	h = e.start()
+	h.initialize("2025-06-18")
+	h.callOK(1, "ping")
+	e.wantBrowsers(1)
+	if after := e.as.Stats(); after != before {
+		t.Errorf("stats after reconnect = %+v, want unchanged %+v", after, before)
+	}
+}
+
+func TestOAuthRefreshesExpiredAccessToken(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	h := e.start()
+	e.ready(h)
+	e.as.ExpireAccessTokens()
+	h.callOK(1, "ping")
+	e.wantBrowsers(1)
+	if st := e.as.Stats(); st.Refreshes != 1 {
+		t.Errorf("refreshes = %d, want 1", st.Refreshes)
+	}
+}
+
+func TestOAuthRefreshesBeforeExpiry(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	e.as.SetTokenLifetime(30 * time.Second)
+	h := e.start()
+	e.ready(h)
+	before := e.as.Stats()
+	h.callOK(1, "ping")
+	after := e.as.Stats()
+	if after.Refreshes <= before.Refreshes || after.Unauthorized != before.Unauthorized {
+		t.Errorf("stats %+v -> %+v, want a refresh and no 401", before, after)
+	}
+}
+
+func TestOAuthRevokedRefreshTokenSignsInAgain(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	h := e.start()
+	e.ready(h)
+	e.as.RevokeAll()
+	h.callOK(1, "ping")
+	e.wantBrowsers(2)
+	if st := e.as.Stats(); st.Refreshes != 1 || st.CodeExchanges != 2 {
+		t.Errorf("stats = %+v, want one refused refresh, then a second code exchange", st)
+	}
+}
+
+func TestOAuthFailedSignInIsNotRetried(t *testing.T) {
+	cases := []struct {
+		name string
+		mode mockoauth.Mode
+		args []string
+		want string
+	}{
+		{"denied", mockoauth.Deny, nil, "access_denied"},
+		{"timeout", mockoauth.Abandon, []string{"--auth-timeout", "300ms"}, "no sign-in within 300ms"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAuthEnv(t, nil)
+			e.as.SetMode(c.mode)
+			h := e.start(c.args...)
+			h.callErr(0, "initialize", initParams(), "401", c.want, "restart the MCP server")
+			e.as.SetMode(mockoauth.Approve)
+			h.callErr(1, "initialize", initParams(), "restart the MCP server")
+			e.wantBrowsers(1)
+			h.stop()
+		})
+	}
+}
+
+func TestOAuthSecurityFailuresStopTheBridge(t *testing.T) {
+	cases := []struct {
+		name     string
+		setup    func(*mockoauth.Server)
+		browsers int
+	}{
+		{"wrong state", func(as *mockoauth.Server) { as.SetMode(mockoauth.WrongState) }, 1},
+		{"wrong issuer in callback", func(as *mockoauth.Server) { as.SetMode(mockoauth.WrongIssuer) }, 1},
+		{"missing issuer in callback", func(as *mockoauth.Server) { as.SetMode(mockoauth.MissingIssuer) }, 1},
+		{"metadata for another issuer", func(as *mockoauth.Server) {
+			as.EditMetadata(func(m map[string]any) { m["issuer"] = "https://other.example.com/oauth" })
+		}, 0},
+		{"metadata issuer with a slash added", func(as *mockoauth.Server) {
+			as.EditMetadata(func(m map[string]any) { m["issuer"] = as.Issuer + "/" })
+		}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAuthEnv(t, nil)
+			c.setup(e.as)
+			h := e.start()
+			h.sendMsg(mockmcp.Request(0, "initialize", initParams()))
+			if code := h.wait(); code != 1 {
+				t.Errorf("exit code = %d, want 1", code)
+			}
+			if !strings.Contains(h.p.stderr.String(), "security check failed") {
+				t.Errorf("stderr = %q, want a security error", h.p.stderr.String())
+			}
+			e.wantBrowsers(c.browsers)
+			if st := e.as.Stats(); c.browsers == 0 && (st.Registrations != 0 || st.Authorizations != 0) {
+				t.Errorf("stats = %+v, want no registration or authorization", st)
+			}
+		})
+	}
+}
+
+func TestOAuthStepUpOnInsufficientScope(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	h := e.start()
+	e.ready(h)
+	e.as.RequireScope("mcp:admin")
+	h.callOK(1, "ping")
+	h.callOK(2, "ping")
+	q := e.wantBrowsers(2)
+	if got := q[1].Get("scope"); got != "mcp:tools offline_access mcp:admin" {
+		t.Errorf("step-up scope = %q, want the granted scope plus mcp:admin", got)
+	}
+}
+
+func TestOAuthRegistersAgainWhenClientIsRejected(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	h := e.start()
+	e.ready(h)
+	e.as.InvalidateClients()
+	h.callOK(1, "ping")
+	q := e.wantBrowsers(2)
+	if q[0].Get("client_id") == q[1].Get("client_id") {
+		t.Error("the second sign-in reused the rejected client")
+	}
+	if st := e.as.Stats(); st.Registrations != 2 {
+		t.Errorf("registrations = %d, want 2", st.Registrations)
+	}
+}
+
+func TestOAuthRegistersAgainForNewRedirectURI(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	h := e.start()
+	h.initialize("2025-06-18")
+	h.stop()
+	first, _ := url.Parse(e.wantBrowsers(1)[0].Get("redirect_uri"))
+	ln, err := net.Listen("tcp", first.Host)
+	if err != nil {
+		t.Skipf("cannot take the callback port %s: %v", first.Host, err)
+	}
+	defer ln.Close()
+
+	e.as.RevokeAll()
+	h = e.start()
+	h.initialize("2025-06-18")
+	second, _ := url.Parse(e.wantBrowsers(2)[1].Get("redirect_uri"))
+	p1, _ := strconv.Atoi(first.Port())
+	if p2, _ := strconv.Atoi(second.Port()); p2 != p1+1 {
+		t.Errorf("second redirect port = %d, want %d", p2, p1+1)
+	}
+	if st := e.as.Stats(); st.Registrations != 2 {
+		t.Errorf("registrations = %d, want 2", st.Registrations)
+	}
+}
+
+func TestOAuthClientIDMetadataDocument(t *testing.T) {
+	const doc = "https://example.com/mcp-bridge/client.json"
+	for _, supported := range []bool{true, false} {
+		t.Run(fmt.Sprintf("supported=%v", supported), func(t *testing.T) {
+			e := newAuthEnv(t, map[string]string{"client_metadata_url": doc})
+			e.as.EditMetadata(func(m map[string]any) { m["client_id_metadata_document_supported"] = supported })
+			h := e.start()
+			h.initialize("2025-06-18")
+			q := e.wantBrowsers(1)[0]
+			wantRegistrations := 0
+			if !supported {
+				wantRegistrations = 1
+			}
+			if got := q.Get("client_id") == doc; got != supported {
+				t.Errorf("client_id = %q, want the metadata document URL: %v", q.Get("client_id"), supported)
+			}
+			if st := e.as.Stats(); st.Registrations != wantRegistrations || st.CodeExchanges != 1 {
+				t.Errorf("stats = %+v, want %d registrations and one code exchange", st, wantRegistrations)
+			}
+		})
+	}
+}
+
+func TestOAuthRejectsUnsafeMetadata(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*mockoauth.Server)
+		want  string
+	}{
+		{"http token endpoint", func(as *mockoauth.Server) {
+			as.EditMetadata(func(m map[string]any) { m["token_endpoint"] = "http://example.com/oauth/token" })
+		}, "token_endpoint"},
+		{"http authorization endpoint", func(as *mockoauth.Server) {
+			as.EditMetadata(func(m map[string]any) { m["authorization_endpoint"] = "http://example.com/oauth/authorize" })
+		}, "authorization_endpoint"},
+		{"redirecting metadata", func(as *mockoauth.Server) { as.RedirectMetadata(true) }, "redirects are not allowed"},
+		{"no S256", func(as *mockoauth.Server) {
+			as.EditMetadata(func(m map[string]any) { m["code_challenge_methods_supported"] = []string{"plain"} })
+		}, "S256"},
+		{"no metadata", func(as *mockoauth.Server) { as.EditMetadata(func(m map[string]any) { clear(m) }) }, "no authorization server metadata"},
+		{"no registration", func(as *mockoauth.Server) {
+			as.EditMetadata(func(m map[string]any) { delete(m, "registration_endpoint") })
+		}, "registration_endpoint"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAuthEnv(t, nil)
+			c.setup(e.as)
+			h := e.start()
+			h.callErr(0, "initialize", initParams(), c.want)
+			e.wantBrowsers(0)
+
+			e.as.ResetMetadata()
+			e.as.RedirectMetadata(false)
+			if res := h.call(1, "initialize", initParams()); res.Error != nil {
+				t.Fatalf("initialize after the server was fixed: %v", res.Error)
+			}
+			e.wantBrowsers(1)
+		})
+	}
+}
+
+func TestOAuthConcurrentRejectionsShareOneSignIn(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	h := e.start()
+	e.ready(h)
+	e.as.RevokeAll()
+	release := e.browser.holdNext()
+	defer release()
+	const n = 5
+	for i := range n {
+		h.sendMsg(mockmcp.Request(10+i, "ping", nil))
+	}
+	for range n {
+		within(t, "401", e.as.Unauthorized)
+	}
+	release()
+	for i := range n {
+		if res := h.response(10 + i); res.Error != nil {
+			t.Errorf("ping %d: %v", 10+i, res.Error)
+		}
+	}
+	e.wantBrowsers(2)
+}
+
+func TestOAuthRecoversUnauthorizedStream(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	e.mcp.Handle("initialize", func(ex *mockmcp.Exchange) {
+		e.as.ExpireAccessTokens()
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		json.Unmarshal(ex.Request.Params, &p)
+		ex.SetHeader("Mcp-Session-Id", mockmcp.SessionID)
+		ex.Reply(mockmcp.InitializeResult(p.ProtocolVersion))
+	})
+	h := e.start()
+	h.initialize("2025-06-18")
+	for {
+		if within(t, "401 on the GET stream", e.as.Unauthorized) == http.MethodGet {
+			break
+		}
+	}
+	stream := within(t, "standalone GET stream", e.mcp.Streams)
+	stream.Send(mockmcp.Notification("notifications/tools/list_changed", nil))
+	h.request("notifications/tools/list_changed")
+	e.wantBrowsers(1)
+	if st := e.as.Stats(); st.Refreshes != 1 {
+		t.Errorf("refreshes = %d, want 1", st.Refreshes)
+	}
+}
+
+func TestOAuthShutdownOpensNoBrowser(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	h := e.start()
+	e.ready(h)
+	e.as.RevokeAll()
+	h.stop()
+	if m := within(t, "401 on DELETE", e.as.Unauthorized); m != http.MethodDelete {
+		t.Errorf("401 for %s, want DELETE", m)
+	}
+	e.wantBrowsers(1)
+}
+
+func TestOAuthBadSavedSignInSignsInAgain(t *testing.T) {
+	const content = "copied-record-content"
+	for name, save := range map[string]func(e *authEnv) error{
+		"undecryptable": func(e *authEnv) error {
+			sum := sha256.Sum256([]byte(e.mcp.URL))
+			if err := os.MkdirAll(e.authDir, 0o700); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(e.authDir, hex.EncodeToString(sum[:])), []byte(content), 0o600)
+		},
+		"unparsable": func(e *authEnv) error {
+			return tokenstore.New(e.authDir).Save(e.mcp.URL, []byte(content))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newAuthEnv(t, nil)
+			if err := save(e); err != nil {
+				t.Fatal(err)
+			}
+			h := e.start()
+			h.initialize("2025-06-18")
+			e.wantBrowsers(1)
+			logs := h.logText()
+			if !strings.Contains(logs, `level=INFO msg="ignoring a saved sign-in`) || strings.Contains(logs, "level=WARN") || strings.Contains(logs, content) {
+				t.Errorf("want one INFO line about the ignored sign-in, no warning, and none of its content:\n%s", logs)
+			}
+		})
+	}
+}
+
+func TestOAuthUnwritableAuthDir(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory the test user cannot write to")
+	}
+	e := newAuthEnv(t, nil)
+	exeDir := filepath.Join(e.dir, "exe")
+	if err := os.Mkdir(exeDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(exeDir, 0o700) })
+	e.authDir = filepath.Join(exeDir, "mcp-bridge-data", "1000", "auth")
+
+	h := e.start()
+	h.initialize("2025-06-18")
+	h.callOK(1, "ping")
+	h.stop()
+	e.wantBrowsers(1)
+	want := "create the sign-in directory: mkdir " + filepath.Join(exeDir, "mcp-bridge-data") + ": permission denied"
+	if logs := h.logText(); !strings.Contains(logs, want) {
+		t.Errorf("the log does not contain %q:\n%s", want, logs)
+	}
+}
+
+func TestOAuthLogsNoSecrets(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	e.as.EditMetadata(func(m map[string]any) { m["token_endpoint_auth_methods_supported"] = []string{"client_secret_post"} })
+	h := e.start()
+	e.ready(h)
+	e.as.ExpireAccessTokens()
+	h.callOK(1, "ping")
+	e.as.RequireScope("mcp:admin")
+	h.callOK(2, "ping")
+	e.as.RevokeAll()
+	h.callOK(3, "ping")
+	h.stop()
+
+	e.as.RevokeAll()
+	e.as.SetMode(mockoauth.Deny)
+	h = e.start()
+	h.callErr(0, "initialize", initParams(), "access_denied")
+	h.stop()
+
+	e.wantBrowsers(4)
+	logs, err := os.ReadFile(h.logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(logs) + h.p.stderr.String()
+	if !strings.Contains(out, "level=DEBUG") || !strings.Contains(out, "signed in") {
+		t.Fatalf("the log lacks debug lines or sign-ins:\n%s", out)
+	}
+	secrets := e.as.Secrets()
+	if len(secrets) < 15 {
+		t.Fatalf("only %d secrets issued; the scenario did not run", len(secrets))
+	}
+	for _, s := range secrets {
+		if strings.Contains(out, s) {
+			t.Errorf("the log or stderr contains the secret %q", s)
+		}
+	}
+}
+
+func TestResetAuth(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	h := e.start()
+	h.initialize("2025-06-18")
+	h.stop()
+
+	for _, want := range []string{"deleted the saved sign-in for " + e.mcp.URL, "no saved sign-in for " + e.mcp.URL} {
+		stdout, stderr := &syncBuffer{}, &syncBuffer{}
+		code := app.Run(context.Background(), []string{"--config", e.cfg, "--reset-auth"},
+			app.IO{Stdout: nopCloser{stdout}, Stderr: stderr, AuthDir: e.authDir})
+		if code != 0 || stdout.String() != "" || stderr.String() != "mcp-bridge: "+want+"\n" {
+			t.Errorf("--reset-auth: exit %d, stdout %q, stderr %q; want 0, nothing, and %q", code, stdout.String(), stderr.String(), want)
+		}
+	}
+
+	h = e.start()
+	h.initialize("2025-06-18")
+	e.wantBrowsers(2)
+}
+
+type nopCloser struct{ *syncBuffer }
+
+func (nopCloser) Close() error { return nil }
