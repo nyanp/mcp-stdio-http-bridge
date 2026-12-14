@@ -48,6 +48,7 @@ func TestWindowsRoute(t *testing.T) {
 		{"static default port", "", fakeWinHTTP{settings: winSettings{Proxy: "proxy.corp"}}, "windows-static", "http://proxy.corp:80"},
 		{"static http prefix", "", fakeWinHTTP{settings: winSettings{Proxy: "http://proxy.corp:3128"}}, "windows-static", "http://proxy.corp:3128"},
 		{"static https prefix", "", fakeWinHTTP{settings: winSettings{Proxy: "HTTPS://proxy.corp:8443/"}}, "windows-static", "https://proxy.corp:8443"},
+		{"static https default port", "", fakeWinHTTP{settings: winSettings{Proxy: "https://proxy.corp"}}, "windows-static", "https://proxy.corp:443"},
 		{"static IPv6", "", fakeWinHTTP{settings: winSettings{Proxy: "[2001:db8::1]:8080"}}, "windows-static", "http://[2001:db8::1]:8080"},
 		{"static list uses the first", "", fakeWinHTTP{settings: winSettings{Proxy: "a.corp:1;b.corp:2"}}, "windows-static", "http://a.corp:1"},
 		{"per scheme uses https", "", fakeWinHTTP{settings: winSettings{Proxy: "http=a.corp:80;https=b.corp:443;socks=c.corp:1080"}}, "windows-static", "http://b.corp:443"},
