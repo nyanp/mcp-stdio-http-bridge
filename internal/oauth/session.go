@@ -243,11 +243,12 @@ func (s *Session) run(ctx context.Context, d demand) error {
 	}
 	opened, err := s.signIn(ctx, d, granted)
 	switch {
-	case err == nil || ctx.Err() != nil:
+	case err == nil:
 	case errors.Is(err, ErrSecurity):
 		s.latch(err)
 		s.log.Error("sign-in failed a security check; stopping", "err", err)
 		s.opts.OnFatal(err)
+	case ctx.Err() != nil:
 	case opened:
 		err = s.latch(fmt.Errorf("browser sign-in failed: %w; restart the MCP server in Claude Desktop to try again", err))
 		s.log.Error("browser sign-in failed; no new browser opens until the bridge restarts", "err", err)
