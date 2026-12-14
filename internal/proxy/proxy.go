@@ -12,6 +12,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -30,8 +31,8 @@ const (
 	SourceDirect        Source = "direct"
 )
 
-// Resolve returns the route to target and logs it. The log shows only the
-// proxy's scheme, host, and port, never its user info.
+// Resolve returns the route to target and logs it with target's host. The log
+// shows only the proxy's scheme, host, and port, never its user info.
 //
 // Loopback addresses are always direct. For any other target, when
 // HTTPS_PROXY or https_proxy is set, Go's environment rules decide,
@@ -45,8 +46,27 @@ func Resolve(target *url.URL, log *slog.Logger) Route {
 	if r.URL != nil {
 		proxy = (&url.URL{Scheme: r.URL.Scheme, Host: r.URL.Host}).String()
 	}
-	log.Info("proxy route", "source", r.Source, "proxy", proxy)
+	log.Info("proxy route", "host", target.Host, "source", r.Source, "proxy", proxy)
 	return r
+}
+
+// PerHost returns a Proxy function for http.Transport. It resolves the route
+// to a host when the first request for it arrives, and reuses that route for
+// every later request to the host.
+func PerHost(log *slog.Logger) func(*http.Request) (*url.URL, error) {
+	var mu sync.Mutex
+	routes := map[string]func() *url.URL{}
+	return func(req *http.Request) (*url.URL, error) {
+		mu.Lock()
+		route, ok := routes[req.URL.Host]
+		if !ok {
+			target := &url.URL{Scheme: req.URL.Scheme, Host: req.URL.Host, Path: req.URL.Path}
+			route = sync.OnceValue(func() *url.URL { return Resolve(target, log).URL })
+			routes[req.URL.Host] = route
+		}
+		mu.Unlock()
+		return route(), nil
+	}
 }
 
 type winSettings struct {

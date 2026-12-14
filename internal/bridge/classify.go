@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"net/url"
 	"sync/atomic"
 )
 
@@ -59,7 +58,6 @@ func isOp(err error, op string) bool {
 
 type tracedTransport struct {
 	*http.Transport
-	proxy *url.URL
 }
 
 func (t *tracedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -83,17 +81,21 @@ func (t *tracedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	case err == nil, errors.Is(err, ErrProxyAuthRequired), errors.Is(err, errProxyConnect):
 	case handshakeFailed.Load():
 		err = fmt.Errorf("%w: %w", errTLSHandshake, err)
-	case t.inProxyConnect(connected.Load(), handshakes.Load()):
+	case t.inProxyConnect(req, connected.Load(), handshakes.Load()):
 		err = fmt.Errorf("%w: %w", errProxyConnect, err)
 	}
 	return resp, err
 }
 
-func (t *tracedTransport) inProxyConnect(connected bool, handshakes int32) bool {
-	if t.proxy == nil || !connected {
+func (t *tracedTransport) inProxyConnect(req *http.Request, connected bool, handshakes int32) bool {
+	if t.Proxy == nil || !connected {
 		return false
 	}
-	if t.proxy.Scheme == "https" {
+	proxy, err := t.Proxy(req)
+	if err != nil || proxy == nil {
+		return false
+	}
+	if proxy.Scheme == "https" {
 		return handshakes == 1
 	}
 	return handshakes == 0
