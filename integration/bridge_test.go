@@ -549,7 +549,7 @@ func TestDataDirectory(t *testing.T) {
 
 		stdout, stderr, err := run()
 		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || stdout != "" || !strings.Contains(stderr, "cannot create data directory "+link) {
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || stdout != "" || !strings.Contains(stderr, "cannot create data directory ") || !strings.Contains(stderr, filepath.Base(probe)+": it is a link") {
 			t.Errorf("err %v, stdout %q, stderr %q; want exit 1, no stdout, and the data directory error", err, stdout, stderr)
 		}
 		if entries, err := os.ReadDir(target); err != nil || len(entries) > 0 {
