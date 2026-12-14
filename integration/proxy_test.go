@@ -34,20 +34,26 @@ func TestEnvProxyCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	withUser.User = url.UserPassword("user", "secret")
+	withUser.User = url.UserPassword("proxy-account", "secret")
 	h := startBridge(t, binary("HTTPS_PROXY="+withUser.String()), onTestHost(t, srv.URL))
 	h.initialize("2025-06-18")
 
-	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:secret"))
-	if c := within(t, "CONNECT", proxy.Connects); c.Authorization != want {
-		t.Errorf("Proxy-Authorization = %q, want %q", c.Authorization, want)
+	token := base64.StdEncoding.EncodeToString([]byte("proxy-account:secret"))
+	if c := within(t, "CONNECT", proxy.Connects); c.Authorization != "Basic "+token {
+		t.Errorf("Proxy-Authorization = %q, want %q", c.Authorization, "Basic "+token)
 	}
 	h.p.stdin.Close()
 	if code := h.wait(); code != 0 {
 		t.Errorf("exit code = %d, want 0", code)
 	}
-	if log := h.logText(); strings.Contains(log, "secret") || !strings.Contains(log, "proxy=http://user:xxxxx@") {
-		t.Errorf("log must show the redacted proxy and never the password:\n%s", log)
+	log := h.logText()
+	if !strings.Contains(log, "source=env proxy="+proxy.URL+"\n") {
+		t.Errorf("log does not show the proxy as scheme://host:port:\n%s", log)
+	}
+	for _, credential := range []string{"proxy-account", "secret", token} {
+		if strings.Contains(log, credential) {
+			t.Errorf("log contains %q:\n%s", credential, log)
+		}
 	}
 }
 

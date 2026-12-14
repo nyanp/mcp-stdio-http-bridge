@@ -28,19 +28,20 @@ const (
 	sourceDirect        = "direct"
 )
 
-// Resolve returns the route to target and logs it.
+// Resolve returns the route to target and logs it. The log shows only the
+// proxy's scheme, host, and port, never its user info.
 //
 // Loopback addresses are always direct. For any other target, when
-// HTTPS_PROXY or https_proxy is set, Go's environment rules decide, including NO_PROXY.
-// HTTP_PROXY never applies, because the bridge makes only https requests.
-// Otherwise, on Windows, the user's proxy settings decide: automatic
-// configuration (WPAD or a PAC file) first, then the static proxy and its
-// bypass list.
+// HTTPS_PROXY or https_proxy is set, Go's environment rules decide,
+// including NO_PROXY. HTTP_PROXY never applies, because the bridge makes
+// only https requests. Otherwise, on Windows, the user's proxy settings
+// decide: automatic configuration (WPAD or a PAC file) first, then the
+// static proxy and its bypass list.
 func Resolve(target *url.URL, log *slog.Logger) Route {
 	r := resolve(target, log, systemSettings)
 	proxy := "direct"
 	if r.URL != nil {
-		proxy = r.URL.Redacted()
+		proxy = (&url.URL{Scheme: r.URL.Scheme, Host: r.URL.Host}).String()
 	}
 	log.Info("proxy route", "source", r.Source, "proxy", proxy)
 	return r
