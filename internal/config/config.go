@@ -18,7 +18,6 @@ import (
 	"strings"
 )
 
-// FileName is the name of the config file.
 const FileName = "mcp-bridge-config.json"
 
 // ExeDir returns the directory of the running executable, with symlinks
@@ -37,7 +36,8 @@ func ExeDir() (string, error) {
 // DefaultPath returns the config file to read when no path is given: FileName
 // in the executable's directory if it exists, and otherwise FileName in the
 // user's home directory. A file that exists but cannot be read still wins, so
-// Load reports it instead of the bridge reading another file.
+// Load reports it instead of the bridge reading another file. So does a
+// symlink whose target is missing.
 func DefaultPath() (string, error) {
 	exeDir, _ := ExeDir()
 	home, _ := os.UserHomeDir()
@@ -51,7 +51,7 @@ func find(exeDir, home string) (string, error) {
 			continue
 		}
 		path := filepath.Join(dir, FileName)
-		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 			return path, nil
 		}
 		searched = append(searched, path)
@@ -62,7 +62,9 @@ func find(exeDir, home string) (string, error) {
 // DataDir returns <exe dir>/mcp-bridge-data/<user id>/, creating it with
 // access restricted to the current user. The user id is the current user's
 // SID on Windows and the numeric uid elsewhere. Every call restricts the
-// directory again, even when it already exists.
+// directory again, even when it already exists. It refuses a directory that
+// is a link or junction, or that another user owns, before it changes any
+// permissions.
 func DataDir(exeDir string) (string, error) {
 	id, err := userID()
 	if err != nil {
@@ -80,6 +82,16 @@ func makeUserDir(dir string) error {
 		return err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Type() != fs.ModeDir {
+		return errors.New("it is a link, not a directory")
+	}
+	if err := checkOwner(dir, fi); err != nil {
 		return err
 	}
 	return restrictToUser(dir)

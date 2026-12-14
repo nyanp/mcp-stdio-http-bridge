@@ -1,6 +1,11 @@
 package config
 
-import "golang.org/x/sys/windows"
+import (
+	"fmt"
+	"io/fs"
+
+	"golang.org/x/sys/windows"
+)
 
 func currentUser() (*windows.SID, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -16,6 +21,32 @@ func userID() (string, error) {
 		return "", err
 	}
 	return sid.String(), nil
+}
+
+func checkOwner(dir string, _ fs.FileInfo) error {
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return err
+	}
+	user, err := currentUser()
+	if err != nil {
+		return err
+	}
+	if owner.Equals(user) {
+		return nil
+	}
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return err
+	}
+	if member, err := windows.Token(0).IsMember(admins); err == nil && member && owner.Equals(admins) {
+		return nil
+	}
+	return fmt.Errorf("it belongs to %s, not the current user", owner)
 }
 
 func restrictToUser(dir string) error {

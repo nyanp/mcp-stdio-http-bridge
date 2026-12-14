@@ -442,8 +442,9 @@ func TestConfigLookup(t *testing.T) {
 		return path
 	}
 	writeConfig(filepath.Join(exeDir, config.FileName), "https://127.0.0.1:1/exe-dir")
-	writeConfig(filepath.Join(home, config.FileName), "https://127.0.0.1:1/home")
+	homeConfig := writeConfig(filepath.Join(home, config.FileName), "https://127.0.0.1:1/home")
 	flagConfig := writeConfig(filepath.Join(t.TempDir(), "flag.json"), "https://127.0.0.1:1/flag")
+	exeWithoutConfig := copyBridge(t, t.TempDir())
 
 	run := func(exe, home string, args ...string) (logs, stderr string, err error) {
 		t.Helper()
@@ -461,15 +462,19 @@ func TestConfigLookup(t *testing.T) {
 
 	for _, c := range []struct {
 		name string
+		exe  string
 		args []string
-		want string
+		want []string
 	}{
-		{"next to the executable", nil, "server_url=https://127.0.0.1:1/exe-dir"},
-		{"--config overrides", []string{"--config", flagConfig}, "server_url=https://127.0.0.1:1/flag"},
+		{"next to the executable", exe, nil, []string{"server_url=https://127.0.0.1:1/exe-dir"}},
+		{"--config overrides", exe, []string{"--config", flagConfig}, []string{"server_url=https://127.0.0.1:1/flag"}},
+		{"home directory", exeWithoutConfig, nil, []string{"config=" + homeConfig + " ", "server_url=https://127.0.0.1:1/home"}},
 	} {
-		logs, stderr, err := run(exe, home, c.args...)
-		if err != nil || !strings.Contains(logs, c.want) {
-			t.Errorf("%s: err %v, want log %q\nstderr:\n%s\nlog:\n%s", c.name, err, c.want, stderr, logs)
+		logs, stderr, err := run(c.exe, home, c.args...)
+		for _, want := range c.want {
+			if err != nil || !strings.Contains(logs, want) {
+				t.Errorf("%s: err %v, want log %q\nstderr:\n%s\nlog:\n%s", c.name, err, want, stderr, logs)
+			}
 		}
 	}
 
@@ -526,6 +531,35 @@ func TestDataDirectory(t *testing.T) {
 		readLog(t, logs[0])
 	})
 
+	t.Run("link at the user folder", func(t *testing.T) {
+		exeDir, target := t.TempDir(), t.TempDir()
+		run := bridgeIn(t, exeDir)
+		probe, err := config.DataDir(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(exeDir, "mcp-bridge-data", filepath.Base(probe))
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		plantLink(t, link, target)
+
+		stdout, stderr, err := run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || stdout != "" || !strings.Contains(stderr, "cannot create data directory ") || !strings.Contains(stderr, filepath.Base(probe)+": it is a link") {
+			t.Errorf("err %v, stdout %q, stderr %q; want exit 1, no stdout, and the data directory error", err, stdout, stderr)
+		}
+		if entries, err := os.ReadDir(target); err != nil || len(entries) > 0 {
+			t.Errorf("link target holds %v (%v), want it empty", entries, err)
+		}
+		if fi, err := os.Stat(target); runtime.GOOS != "windows" && (err != nil || fi.Mode().Perm() != 0o755) {
+			t.Errorf("link target mode %v (%v), want 0755 unchanged", fi.Mode(), err)
+		}
+	})
+
 	t.Run("unwritable executable directory", func(t *testing.T) {
 		exeDir := t.TempDir()
 		run := bridgeIn(t, exeDir)
@@ -542,6 +576,19 @@ func TestDataDirectory(t *testing.T) {
 		}
 		readLog(t, logFile)
 	})
+}
+
+func plantLink(t *testing.T, link, target string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J: %v\n%s", err, out)
+		}
+		return
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func copyBridge(t *testing.T, dir string) string {

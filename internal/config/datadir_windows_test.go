@@ -25,10 +25,15 @@ func currentUserID(t *testing.T) string { return tokenUser(t).String() }
 
 func checkPrivate(t *testing.T, dir string) {
 	t.Helper()
-	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
 		t.Fatal(err)
 	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s owner: %s", dir, owner)
 	control, _, err := sd.Control()
 	if err != nil {
 		t.Fatal(err)
@@ -54,6 +59,34 @@ func checkPrivate(t *testing.T, dir string) {
 		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || !sid.Equals(user) {
 			t.Errorf("%s ACE %d is type %d for %s, want an allow ACE for %s", dir, i, ace.Header.AceType, sid, user)
 		}
+	}
+}
+
+var linkKinds = map[string]func(t *testing.T, link, target string){
+	"symlink": func(t *testing.T, link, target string) {
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("cannot create a symlink without Developer Mode or elevation: %v", err)
+		}
+	},
+	"junction": func(t *testing.T, link, target string) {
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			t.Fatalf("mklink /J: %v\n%s", err, out)
+		}
+	},
+}
+
+func checkLoose(t *testing.T, dir string) {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if control&windows.SE_DACL_PROTECTED != 0 {
+		t.Errorf("%s has a protected DACL, want its inherited ACEs unchanged", dir)
 	}
 }
 

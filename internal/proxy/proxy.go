@@ -15,31 +15,35 @@ import (
 	"unicode"
 )
 
-// Route is how the bridge reaches the server.
 type Route struct {
 	URL    *url.URL // nil means direct
-	Source string   // "env", "windows-static", "windows-auto", "direct"
+	Source Source
 }
 
+// Source is the setting a Route came from.
+type Source string
+
 const (
-	sourceEnv           = "env"
-	sourceWindowsStatic = "windows-static"
-	sourceWindowsAuto   = "windows-auto"
-	sourceDirect        = "direct"
+	SourceEnv           Source = "env"
+	SourceWindowsStatic Source = "windows-static"
+	SourceWindowsAuto   Source = "windows-auto"
+	SourceDirect        Source = "direct"
 )
 
-// Resolve returns the route to target and logs it.
+// Resolve returns the route to target and logs it. The log shows only the
+// proxy's scheme, host, and port, never its user info.
 //
-// When HTTPS_PROXY or https_proxy is set, Go's environment rules decide,
-// including NO_PROXY. HTTP_PROXY never applies, because the bridge makes only
-// https requests. Otherwise, on Windows, the user's proxy settings decide:
-// automatic configuration (WPAD or a PAC file) first, then the static proxy
-// and its bypass list. Loopback addresses are always direct.
+// Loopback addresses are always direct. For any other target, when
+// HTTPS_PROXY or https_proxy is set, Go's environment rules decide,
+// including NO_PROXY. HTTP_PROXY never applies, because the bridge makes
+// only https requests. Otherwise, on Windows, the user's proxy settings
+// decide: automatic configuration (WPAD or a PAC file) first, then the
+// static proxy and its bypass list.
 func Resolve(target *url.URL, log *slog.Logger) Route {
 	r := resolve(target, log, systemSettings)
 	proxy := "direct"
 	if r.URL != nil {
-		proxy = r.URL.Redacted()
+		proxy = (&url.URL{Scheme: r.URL.Scheme, Host: r.URL.Host}).String()
 	}
 	log.Info("proxy route", "source", r.Source, "proxy", proxy)
 	return r
@@ -58,45 +62,48 @@ type winHTTP interface {
 }
 
 func resolve(target *url.URL, log *slog.Logger, win winHTTP) Route {
+	if isLoopback(target.Hostname()) {
+		return Route{Source: SourceDirect}
+	}
 	if os.Getenv("HTTPS_PROXY") != "" || os.Getenv("https_proxy") != "" {
 		u, err := http.ProxyFromEnvironment(&http.Request{URL: target})
 		if err != nil {
 			log.Warn("HTTPS_PROXY is not a valid proxy URL; connecting directly")
-			return Route{Source: sourceEnv}
+			return Route{Source: SourceEnv}
 		}
-		return Route{URL: u, Source: sourceEnv}
+		return Route{URL: u, Source: SourceEnv}
 	}
-	if win == nil || isLoopback(target.Hostname()) {
-		return Route{Source: sourceDirect}
+	if win == nil {
+		return Route{Source: SourceDirect}
 	}
 	s, err := win.ieSettings()
 	if err != nil {
 		log.Info("cannot read the Windows proxy settings; connecting directly", "err", err)
-		return Route{Source: sourceDirect}
+		return Route{Source: SourceDirect}
 	}
 	if s.AutoDetect || s.AutoConfigURL != "" {
 		list, err := win.autoProxy(target.String(), s.AutoDetect, s.AutoConfigURL)
+		var u *url.URL
 		if err == nil {
-			return fromList(list, sourceWindowsAuto, log)
+			u, err = httpsProxy(list)
+		}
+		if err == nil {
+			return Route{URL: u, Source: SourceWindowsAuto}
 		}
 		log.Info("Windows automatic proxy configuration failed", "auto_detect", s.AutoDetect, "pac", s.AutoConfigURL != "", "err", err)
 	}
 	switch {
 	case s.Proxy == "":
-		return Route{Source: sourceDirect}
+		return Route{Source: SourceDirect}
 	case bypassed(s.Bypass, target):
-		return Route{Source: sourceWindowsStatic}
+		return Route{Source: SourceWindowsStatic}
 	}
-	return fromList(s.Proxy, sourceWindowsStatic, log)
-}
-
-func fromList(list, source string, log *slog.Logger) Route {
-	u, err := httpsProxy(list)
+	u, err := httpsProxy(s.Proxy)
 	if err != nil {
-		log.Info("ignoring an invalid Windows proxy setting; connecting directly", "source", source, "err", err)
-		return Route{Source: sourceDirect}
+		log.Info("ignoring an invalid Windows proxy setting; connecting directly", "err", err)
+		return Route{Source: SourceDirect}
 	}
-	return Route{URL: u, Source: source}
+	return Route{URL: u, Source: SourceWindowsStatic}
 }
 
 var errInvalidProxy = errors.New("invalid proxy address")
@@ -128,6 +135,9 @@ func httpsProxy(list string) (*url.URL, error) {
 	port := u.Port()
 	if port == "" {
 		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
 	}
 	return &url.URL{Scheme: u.Scheme, Host: net.JoinHostPort(u.Hostname(), port)}, nil
 }
@@ -144,7 +154,10 @@ func bypassed(list string, target *url.URL) bool {
 			}
 			continue
 		}
-		if _, rest, ok := strings.Cut(entry, "://"); ok {
+		if scheme, rest, ok := strings.Cut(entry, "://"); ok {
+			if scheme != "https" {
+				continue
+			}
 			entry = rest
 		}
 		pattern, entryPort := strings.Trim(entry, "[]"), ""

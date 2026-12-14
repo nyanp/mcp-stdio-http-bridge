@@ -39,7 +39,7 @@ func TestWindowsRoute(t *testing.T) {
 		name   string
 		target string
 		win    fakeWinHTTP
-		source string
+		source Source
 		proxy  string
 	}{
 		{"no settings", "", fakeWinHTTP{}, "direct", ""},
@@ -48,6 +48,7 @@ func TestWindowsRoute(t *testing.T) {
 		{"static default port", "", fakeWinHTTP{settings: winSettings{Proxy: "proxy.corp"}}, "windows-static", "http://proxy.corp:80"},
 		{"static http prefix", "", fakeWinHTTP{settings: winSettings{Proxy: "http://proxy.corp:3128"}}, "windows-static", "http://proxy.corp:3128"},
 		{"static https prefix", "", fakeWinHTTP{settings: winSettings{Proxy: "HTTPS://proxy.corp:8443/"}}, "windows-static", "https://proxy.corp:8443"},
+		{"static https default port", "", fakeWinHTTP{settings: winSettings{Proxy: "https://proxy.corp"}}, "windows-static", "https://proxy.corp:443"},
 		{"static IPv6", "", fakeWinHTTP{settings: winSettings{Proxy: "[2001:db8::1]:8080"}}, "windows-static", "http://[2001:db8::1]:8080"},
 		{"static list uses the first", "", fakeWinHTTP{settings: winSettings{Proxy: "a.corp:1;b.corp:2"}}, "windows-static", "http://a.corp:1"},
 		{"per scheme uses https", "", fakeWinHTTP{settings: winSettings{Proxy: "http=a.corp:80;https=b.corp:443;socks=c.corp:1080"}}, "windows-static", "http://b.corp:443"},
@@ -66,6 +67,8 @@ func TestWindowsRoute(t *testing.T) {
 		{"bypass other host", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "example.com;other.example.com"}}, "windows-static", "http://p:1"},
 		{"bypass IP glob", "https://10.1.2.3/mcp", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "10.*"}}, "windows-static", ""},
 		{"bypass with scheme", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "https://mcp.example.com"}}, "windows-static", ""},
+		{"bypass with http scheme", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "http://mcp.example.com"}}, "windows-static", "http://p:1"},
+		{"bypass with scheme is case-insensitive", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "HTTPS://*.example.com"}}, "windows-static", ""},
 		{"bypass with matching port", "https://mcp.example.com:8443/mcp", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "*.example.com:8443"}}, "windows-static", ""},
 		{"bypass with default port", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "*.example.com:443"}}, "windows-static", ""},
 		{"bypass with other port", "", fakeWinHTTP{settings: winSettings{Proxy: "p:1", Bypass: "*.example.com:8443"}}, "windows-static", "http://p:1"},
@@ -82,6 +85,8 @@ func TestWindowsRoute(t *testing.T) {
 		{"auto wins over static", "", fakeWinHTTP{settings: winSettings{AutoDetect: true, Proxy: "p:1"}, auto: "pac.corp:8080"}, "windows-auto", "http://pac.corp:8080"},
 		{"auto failure falls back to static", "", fakeWinHTTP{settings: winSettings{AutoDetect: true, Proxy: "p:1"}, autoErr: errFailed}, "windows-static", "http://p:1"},
 		{"auto failure without static", "", fakeWinHTTP{settings: winSettings{AutoConfigURL: "http://wpad/proxy.pac"}, autoErr: errFailed}, "direct", ""},
+		{"invalid auto result falls back to static", "", fakeWinHTTP{settings: winSettings{AutoDetect: true, Proxy: "p:1"}, auto: "broken.corp:invalid"}, "windows-static", "http://p:1"},
+		{"invalid auto result without static", "", fakeWinHTTP{settings: winSettings{AutoDetect: true}, auto: "http://user:secret@pac.corp:8080"}, "direct", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -106,6 +111,23 @@ func TestWindowsRoute(t *testing.T) {
 				t.Errorf("log leaks a credential:\n%s", logs.String())
 			}
 		})
+	}
+}
+
+func TestLoopbackIgnoresEnvProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://proxy.corp:8080")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	for _, target := range []string{"https://LOCALHOST:9000/mcp", "https://localhost/mcp", "https://127.0.0.2:9000/mcp", "https://[::1]:9000/mcp"} {
+		u, err := url.Parse(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		win := &fakeWinHTTP{settings: winSettings{Proxy: "p:1", AutoDetect: true}}
+		if r := resolve(u, slog.New(slog.DiscardHandler), win); r.URL != nil || r.Source != "direct" {
+			t.Errorf("%s: route = %s %v, want direct", target, r.Source, r.URL)
+		}
 	}
 }
 
