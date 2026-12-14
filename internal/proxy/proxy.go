@@ -30,11 +30,12 @@ const (
 
 // Resolve returns the route to target and logs it.
 //
-// When HTTPS_PROXY or https_proxy is set, Go's environment rules decide,
-// including NO_PROXY. HTTP_PROXY never applies, because the bridge makes only
-// https requests. Otherwise, on Windows, the user's proxy settings decide:
-// automatic configuration (WPAD or a PAC file) first, then the static proxy
-// and its bypass list. Loopback addresses are always direct.
+// Loopback addresses are always direct. For any other target, when
+// HTTPS_PROXY or https_proxy is set, Go's environment rules decide, including NO_PROXY.
+// HTTP_PROXY never applies, because the bridge makes only https requests.
+// Otherwise, on Windows, the user's proxy settings decide: automatic
+// configuration (WPAD or a PAC file) first, then the static proxy and its
+// bypass list.
 func Resolve(target *url.URL, log *slog.Logger) Route {
 	r := resolve(target, log, systemSettings)
 	proxy := "direct"
@@ -58,6 +59,9 @@ type winHTTP interface {
 }
 
 func resolve(target *url.URL, log *slog.Logger, win winHTTP) Route {
+	if isLoopback(target.Hostname()) {
+		return Route{Source: sourceDirect}
+	}
 	if os.Getenv("HTTPS_PROXY") != "" || os.Getenv("https_proxy") != "" {
 		u, err := http.ProxyFromEnvironment(&http.Request{URL: target})
 		if err != nil {
@@ -66,7 +70,7 @@ func resolve(target *url.URL, log *slog.Logger, win winHTTP) Route {
 		}
 		return Route{URL: u, Source: sourceEnv}
 	}
-	if win == nil || isLoopback(target.Hostname()) {
+	if win == nil {
 		return Route{Source: sourceDirect}
 	}
 	s, err := win.ieSettings()

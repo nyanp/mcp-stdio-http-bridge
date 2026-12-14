@@ -109,6 +109,23 @@ func TestWindowsRoute(t *testing.T) {
 	}
 }
 
+func TestLoopbackIgnoresEnvProxy(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://proxy.corp:8080")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	for _, target := range []string{"https://LOCALHOST:9000/mcp", "https://localhost/mcp", "https://127.0.0.2:9000/mcp", "https://[::1]:9000/mcp"} {
+		u, err := url.Parse(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		win := &fakeWinHTTP{settings: winSettings{Proxy: "p:1", AutoDetect: true}}
+		if r := resolve(u, slog.New(slog.DiscardHandler), win); r.URL != nil || r.Source != "direct" {
+			t.Errorf("%s: route = %s %v, want direct", target, r.Source, r.URL)
+		}
+	}
+}
+
 func TestWindowsAutoProxyRequest(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "")
 	t.Setenv("https_proxy", "")
