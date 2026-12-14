@@ -13,7 +13,7 @@ scripts/ci.sh build        # dist/mcp-bridge.exe for windows/amd64
 scripts/ci.sh test         # unit and integration tests
 scripts/ci.sh check        # gofmt, go mod tidy, vet, System32-only DLL loads, staticcheck, govulncheck, licenses
 scripts/ci.sh test-race    # needs a C compiler, for example CC="zig cc"
-scripts/ci.sh dist         # reproducible build, binary govulncheck, CycloneDX SBOM, SHA256SUMS
+scripts/ci.sh dist         # reproducible build, binary govulncheck, CycloneDX SBOM, license notices, zip, SHA256SUMS
 ```
 
 Put `mcp-bridge.exe` in a folder you can write to, and add it to `claude_desktop_config.json`:
