@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockoauth"
 	"github.com/nyanp/mcp-stdio-http-bridge/internal/app"
@@ -695,6 +697,71 @@ func TestOAuthLogsNoSecrets(t *testing.T) {
 	for _, s := range secrets {
 		if strings.Contains(out, s) {
 			t.Errorf("the log or stderr contains the secret %q", s)
+		}
+	}
+}
+
+func TestOAuthErrorsNameURLsWithoutQuery(t *testing.T) {
+	const secret = "oauth-query-secret"
+	unreachable := func(t *testing.T) string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Close()
+		return "https://" + l.Addr().String() + "/oauth?token=" + secret
+	}
+	failing := func(t *testing.T) string {
+		srv := mockmcp.StartTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}), mockmcp.TLSOptions{})
+		return srv.Origin + "/prm?token=" + secret
+	}
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, e *authEnv)
+		want  string
+	}{
+		{"unreachable resource metadata", func(t *testing.T, e *authEnv) { e.challengeWith(unreachable(t)) }, "protected resource metadata"},
+		{"failing resource metadata", func(t *testing.T, e *authEnv) { e.challengeWith(failing(t)) }, "HTTP 500"},
+		{"unreachable registration endpoint", func(t *testing.T, e *authEnv) {
+			e.as.EditMetadata(func(m map[string]any) { m["registration_endpoint"] = unreachable(t) })
+		}, "client registration failed"},
+		{"unreachable token endpoint", func(t *testing.T, e *authEnv) {
+			e.as.EditMetadata(func(m map[string]any) { m["token_endpoint"] = unreachable(t) })
+		}, "browser sign-in failed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAuthEnv(t, nil)
+			c.setup(t, e)
+			h := e.start()
+			res := h.call(0, "initialize", initParams())
+			h.stop()
+			if e := wireError(res); e == nil || !strings.Contains(e.Message, c.want) {
+				t.Fatalf("initialize = %v, want an error mentioning %q", res.Error, c.want)
+			}
+			wantNoSecret(t, h, res, secret)
+		})
+	}
+}
+
+// challengeWith makes the MCP server answer every request with a 401 whose
+// resource_metadata is u.
+func (e *authEnv) challengeWith(u string) {
+	e.mcp.Wrap(func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+u+`"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		})
+	})
+}
+
+func wantNoSecret(t *testing.T, h *host, res *jsonrpc.Response, secret string) {
+	t.Helper()
+	for where, text := range map[string]string{"log": h.logText(), "stderr": h.p.stderr.String(), "error response": fmt.Sprint(res.Error)} {
+		if strings.Contains(text, secret) {
+			t.Errorf("the %s shows a URL query:\n%s", where, text)
 		}
 	}
 }
