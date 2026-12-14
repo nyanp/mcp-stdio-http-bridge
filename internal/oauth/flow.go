@@ -200,7 +200,7 @@ func registrationError(err error) error {
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return fmt.Errorf("client registration failed: %w", ue)
+		return fmt.Errorf("client registration failed: %w", withoutQuery(ue))
 	}
 	return errors.New("client registration failed; the response is not logged")
 }

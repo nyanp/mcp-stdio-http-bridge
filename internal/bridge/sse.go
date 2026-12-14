@@ -312,7 +312,7 @@ func (s *LegacySSE) stream(ctx context.Context, timer *time.Timer) error {
 func (s *LegacySSE) resolveEndpoint(data string) (*url.URL, error) {
 	ref, err := url.Parse(data)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUntrustedEndpoint, err)
+		return nil, fmt.Errorf("%w: %v", ErrUntrustedEndpoint, errors.Unwrap(err)) // the *url.Error quotes data
 	}
 	u := s.url.ResolveReference(ref)
 	switch {
@@ -373,6 +373,10 @@ func (s *LegacySSE) post(msg jsonrpc.Message) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.client.Do(req)
+	if ue, ok := err.(*url.Error); ok {
+		// The endpoint's query can hold a session credential.
+		ue.URL, _, _ = strings.Cut(ue.URL, "?")
+	}
 	if err != nil {
 		return err
 	}
