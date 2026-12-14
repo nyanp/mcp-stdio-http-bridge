@@ -41,7 +41,7 @@ var ErrSessionExpired = errors.New("remote MCP session expired")
 // bridge sends only Basic credentials, from the proxy URL.
 var ErrProxyAuthRequired = errors.New("proxy authentication required")
 
-var errProxyConnect = errors.New("proxy refused CONNECT")
+var errProxyConnect = errors.New("proxy CONNECT failed")
 
 // Remote is an mcp.Connection to a Streamable HTTP MCP endpoint.
 type Remote struct {
@@ -76,23 +76,28 @@ var _ mcp.Connection = (*Remote)(nil)
 // rootCAs, or the operating system's trust store when rootCAs is nil. It
 // bounds connection setup but not response time, because a tool call's SSE
 // response stays open until the tool finishes. It refuses redirects so
-// requests reach only the configured URL.
+// requests reach only the configured URL. Its errors from the proxy's
+// CONNECT exchange and from TLS handshakes carry sentinels that classify
+// matches.
 func NewHTTPClient(proxyURL *url.URL, rootCAs *x509.CertPool) *http.Client {
 	var proxy func(*http.Request) (*url.URL, error)
 	if proxyURL != nil {
 		proxy = http.ProxyURL(proxyURL)
 	}
 	return &http.Client{
-		Transport: &http.Transport{
-			Proxy:                  proxy,
-			OnProxyConnectResponse: checkProxyConnect,
-			DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs},
-			TLSHandshakeTimeout:    10 * time.Second,
-			IdleConnTimeout:        90 * time.Second,
-			MaxIdleConnsPerHost:    8,
-			ExpectContinueTimeout:  time.Second,
-			ForceAttemptHTTP2:      true,
+		Transport: &tracedTransport{
+			Transport: &http.Transport{
+				Proxy:                  proxy,
+				OnProxyConnectResponse: checkProxyConnect,
+				DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+				TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs},
+				TLSHandshakeTimeout:    10 * time.Second,
+				IdleConnTimeout:        90 * time.Second,
+				MaxIdleConnsPerHost:    8,
+				ExpectContinueTimeout:  time.Second,
+				ForceAttemptHTTP2:      true,
+			},
+			proxy: proxyURL,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("redirects are not allowed")

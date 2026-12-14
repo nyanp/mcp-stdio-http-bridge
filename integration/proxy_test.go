@@ -78,6 +78,13 @@ func TestProxyFailuresAreClassified(t *testing.T) {
 			return p.URL
 		}
 	}
+	rawReply := func(reply string) func(t *testing.T) string {
+		return func(t *testing.T) string {
+			p := mockmcp.StartProxy(t)
+			p.SetRawReply(func(*http.Request) string { return reply })
+			return p.URL
+		}
+	}
 	closedPort := func(t *testing.T) string {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -95,6 +102,8 @@ func TestProxyFailuresAreClassified(t *testing.T) {
 		{"407", refusing(http.StatusProxyAuthRequired), "proxy_auth_required", true},
 		{"502", refusing(http.StatusBadGateway), "proxy", false},
 		{"unreachable", closedPort, "proxy", false},
+		{"closed during CONNECT", rawReply(""), "proxy", false},
+		{"malformed CONNECT reply", rawReply("NOT-HTTP\r\n\r\n"), "proxy", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv := mockmcp.New(t)
