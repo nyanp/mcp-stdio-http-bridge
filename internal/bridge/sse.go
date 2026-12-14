@@ -102,7 +102,12 @@ func (s *LegacySSE) Read(ctx context.Context) (jsonrpc.Message, error) {
 	case msg := <-s.incoming:
 		return msg, nil
 	case <-s.failed:
-		return nil, s.failErr
+		select {
+		case msg := <-s.incoming:
+			return msg, nil
+		default:
+			return nil, s.failErr
+		}
 	case <-s.closing:
 		return nil, net.ErrClosed
 	case <-ctx.Done():
