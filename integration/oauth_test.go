@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -418,6 +419,23 @@ func TestOAuthStepUpOnInsufficientScope(t *testing.T) {
 	q := e.wantBrowsers(2)
 	if got := q[1].Get("scope"); got != "mcp:tools offline_access mcp:admin" {
 		t.Errorf("step-up scope = %q, want the granted scope plus mcp:admin", got)
+	}
+}
+
+func TestOAuthStepUpRightAfterFirstSignIn(t *testing.T) {
+	for _, tr := range []transport{streamableViaAuto, legacySSE} {
+		t.Run(tr.name, func(t *testing.T) {
+			e := newAuthEnvFor(t, tr.newServer(t), map[string]string{"transport": cmp.Or(tr.config, "auto")})
+			e.as.RequireScope("mcp:admin")
+			h := e.start()
+			h.initialize("2025-06-18")
+			h.callOK(1, "ping")
+			q := e.wantBrowsers(2)
+			if got := q[1].Get("scope"); got != "mcp:tools offline_access mcp:admin" {
+				t.Errorf("step-up scope = %q, want the granted scope plus mcp:admin", got)
+			}
+			h.stop()
+		})
 	}
 }
 
