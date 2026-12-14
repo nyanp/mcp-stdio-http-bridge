@@ -155,20 +155,21 @@ func (s *LegacySSE) Write(_ context.Context, msg jsonrpc.Message) error {
 			defer s.unaccepted.Done()
 		}
 		defer close(posted)
-		// A server can answer on the stream before the earlier POST returns,
-		// so the wait for that POST outlasts Close until the grace period ends.
-		if !s.await(s.endpointReady, s.closing) || prev != nil && !s.await(prev, s.ctx.Done()) {
+		// Both waits outlast Close until the grace period ends: a message
+		// written before Close is still delivered, and a server can answer on
+		// the stream before the earlier POST returns.
+		if !s.await(s.endpointReady, s.ctx.Done()) || prev != nil && !s.await(prev, s.ctx.Done()) {
 			return
 		}
 		err := s.post(msg)
 		if err == nil || s.ctx.Err() != nil {
 			return
 		}
-		s.log.Warn("remote request failed", "msg", describe(msg), "err", err)
+		s.log.Warn("remote request failed", "msg", describe(msg), "err", err, classAttr(err))
 		if call != nil {
 			s.answer(errorResponse(call.ID, err))
 		}
-		if errors.Is(err, ErrSessionExpired) {
+		if fatal(err) {
 			s.fail(err)
 		}
 	}()
@@ -189,7 +190,9 @@ func (s *LegacySSE) await(ch, stop <-chan struct{}) bool {
 }
 
 // Close posts pending notifications and responses for up to closeGrace,
-// closes the event stream, and waits for every goroutine.
+// closes the event stream, and waits for every goroutine. It returns the
+// error that ended the connection, if there was one, including one that
+// happened while Close posted pending messages.
 func (s *LegacySSE) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
@@ -201,6 +204,9 @@ func (s *LegacySSE) Close() error {
 		s.goroutines.Wait()
 		s.client.CloseIdleConnections()
 	})
+	if isClosed(s.failed) {
+		return s.failErr
+	}
 	return nil
 }
 
@@ -209,7 +215,7 @@ func (s *LegacySSE) SessionID() string { return "" }
 
 func (s *LegacySSE) fail(err error) {
 	s.failOnce.Do(func() {
-		s.log.Error("remote connection failed", "err", err)
+		s.log.Error("remote connection failed", "err", err, classAttr(err))
 		s.mu.Lock()
 		s.failErr = err
 		pending := s.pending

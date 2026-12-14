@@ -34,6 +34,7 @@ type Auto struct {
 	legacy    *LegacySSE
 	closed    bool
 	closeOnce sync.Once
+	closeErr  error
 }
 
 var _ mcp.Connection = (*Auto)(nil)
@@ -115,21 +116,23 @@ func (a *Auto) choose(conn mcp.Connection, name, reason string) {
 	close(a.decided)
 }
 
+// Close closes the transports it opened and returns the error that ended
+// the chosen one, if there was one.
 func (a *Auto) Close() error {
 	a.closeOnce.Do(func() {
 		a.mu.Lock()
 		a.closed = true
 		a.mu.Unlock()
 		close(a.closing)
-		a.remote.Close()
+		a.closeErr = a.remote.Close()
 		a.mu.Lock()
 		legacy := a.legacy
 		a.mu.Unlock()
 		if legacy != nil {
-			legacy.Close()
+			a.closeErr = legacy.Close()
 		}
 	})
-	return nil
+	return a.closeErr
 }
 
 func (a *Auto) SessionID() string {
