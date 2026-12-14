@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -136,6 +137,26 @@ func TestProxyAuthFailureWhileShuttingDownExits1(t *testing.T) {
 	}
 	if got := h.errorClass(); got != "proxy_auth_required" {
 		t.Errorf("class = %q, want proxy_auth_required", got)
+	}
+}
+
+func TestDeleteFailureIsClassifiedAndExits0(t *testing.T) {
+	srv := mockmcp.New(t)
+	proxy := mockmcp.StartProxy(t)
+	srv.Handle("initialize", func(e *mockmcp.Exchange) {
+		proxy.SetStatus(http.StatusProxyAuthRequired)
+		e.SetHeader("Connection", "close")
+		e.SetHeader("Mcp-Session-Id", mockmcp.SessionID)
+		e.Reply(mockmcp.InitializeResult("2026-07-28"))
+	})
+	h := startBridge(t, binary("HTTPS_PROXY="+proxy.URL), onTestHost(t, srv.URL))
+	h.call(0, "initialize", initializeParams("2026-07-28"))
+	h.p.stdin.Close()
+	if code := h.wait(); code != 0 {
+		t.Errorf("exit code = %d, want 0", code)
+	}
+	if log := h.logText(); !regexp.MustCompile(`msg="delete session failed" .*class=proxy_auth_required`).MatchString(log) {
+		t.Errorf("log does not show the classified DELETE failure:\n%s", log)
 	}
 }
 

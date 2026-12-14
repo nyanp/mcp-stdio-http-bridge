@@ -220,7 +220,7 @@ func (r *Remote) Close() error {
 			if err == nil {
 				r.setHeaders(req)
 				if resp, err := r.client.Do(req); err != nil {
-					r.log.Warn("delete session failed", "err", err)
+					r.log.Warn("delete session failed", "err", err, classAttr(err))
 				} else {
 					resp.Body.Close()
 				}
