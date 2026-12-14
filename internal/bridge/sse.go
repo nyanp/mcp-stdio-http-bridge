@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -20,6 +21,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// defaultEndpointTimeout bounds each wait for the server while the event
+// stream opens, and the wait from the stream's response to its endpoint event.
 const defaultEndpointTimeout = 30 * time.Second
 
 // ErrUntrustedEndpoint reports an SSE endpoint event that names a URL the
@@ -262,6 +265,12 @@ func (s *LegacySSE) run() {
 		s.fail(fmt.Errorf("no SSE endpoint event within %v", s.endpointTimeout))
 		cancel()
 	})
+	// The timer runs while a request waits for its response, and not while
+	// the user signs in between the GET and its replay.
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn:              func(httptrace.GotConnInfo) { timer.Reset(s.endpointTimeout) },
+		GotFirstResponseByte: func() { timer.Stop() },
+	})
 	err := s.stream(ctx, timer)
 	timer.Stop()
 	if s.ctx.Err() != nil {
@@ -287,6 +296,7 @@ func (s *LegacySSE) stream(ctx context.Context, timer *time.Timer) error {
 	if mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mediaType != "text/event-stream" {
 		return fmt.Errorf("unsupported content type %q", mediaType)
 	}
+	timer.Reset(s.endpointTimeout)
 	return readSSE(resp.Body, func(event string, data []byte) error {
 		switch event {
 		case "endpoint":
