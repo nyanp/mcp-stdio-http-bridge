@@ -15,7 +15,9 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 
@@ -705,4 +707,51 @@ func TestUsageErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInitializedNotificationArrivesBeforeNextRequest(t *testing.T) {
+	forEachTransport(t, func(t *testing.T, m mode, tr transport) {
+		srv := tr.newServer(t)
+		srv.Handle("tools/list", func(e *mockmcp.Exchange) { e.Reply(map[string]any{"tools": []any{}}) })
+		var (
+			mu    sync.Mutex
+			order []string
+		)
+		listArrived := make(chan struct{})
+		srv.Wrap(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					next.ServeHTTP(w, r)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				var msg struct{ Method string }
+				json.Unmarshal(body, &msg)
+				mu.Lock()
+				order = append(order, msg.Method)
+				mu.Unlock()
+				switch msg.Method {
+				case "tools/list":
+					close(listArrived)
+				case "notifications/initialized":
+					select {
+					case <-listArrived:
+					case <-time.After(300 * time.Millisecond):
+					}
+				}
+				next.ServeHTTP(w, r)
+			})
+		})
+		h := tr.start(t, m, srv)
+		h.initialize("2025-11-25")
+		h.call(1, "tools/list", nil)
+
+		mu.Lock()
+		defer mu.Unlock()
+		want := []string{"initialize", "notifications/initialized", "tools/list"}
+		if !slices.Equal(order, want) {
+			t.Errorf("POST order = %q, want %q", order, want)
+		}
+	})
 }
