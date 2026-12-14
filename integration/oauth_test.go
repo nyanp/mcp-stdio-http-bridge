@@ -502,14 +502,18 @@ func TestOAuthConcurrentRejectionsShareOneSignIn(t *testing.T) {
 
 func TestOAuthRecoversUnauthorizedStream(t *testing.T) {
 	e := newAuthEnv(t, nil)
-	e.mcp.Handle("initialize", func(ex *mockmcp.Exchange) {
-		e.as.ExpireAccessTokens()
-		var p struct {
-			ProtocolVersion string `json:"protocolVersion"`
-		}
-		json.Unmarshal(ex.Request.Params, &p)
-		ex.SetHeader("Mcp-Session-Id", mockmcp.SessionID)
-		ex.Reply(mockmcp.InitializeResult(p.ProtocolVersion))
+	// Expire the token as the stream GET arrives. Expiring it any earlier lets
+	// the notifications/initialized POST refresh first, and the GET then never
+	// sees a 401.
+	var expire sync.Once
+	e.mcp.Wrap(func(next http.Handler) http.Handler {
+		protected := e.as.Protect(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/mcp" {
+				expire.Do(e.as.ExpireAccessTokens)
+			}
+			protected.ServeHTTP(w, r)
+		})
 	})
 	h := e.start()
 	h.initialize("2025-06-18")
