@@ -288,6 +288,12 @@ func (cb *callback) serve(state, issuer string, issRequired bool) {
 				return
 			}
 			code, err := checkCallback(r.URL.Query(), state, issuer, issRequired)
+			// Hand over the result before the browser sees the page, so a
+			// shutdown that the page leads to cannot hide it.
+			select {
+			case cb.result <- callbackResult{code, err}:
+			default:
+			}
 			h := w.Header()
 			h.Set("Content-Type", "text/html; charset=utf-8")
 			h.Set("Cache-Control", "no-store")
@@ -300,10 +306,6 @@ func (cb *callback) serve(state, issuer string, issRequired bool) {
 				io.WriteString(w, signedInPage)
 			}
 			w.(http.Flusher).Flush()
-			select {
-			case cb.result <- callbackResult{code, err}:
-			default:
-			}
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ErrorLog:          log.New(io.Discard, "", 0),
@@ -324,7 +326,12 @@ func (cb *callback) wait(ctx context.Context, timeout time.Duration) (string, er
 	case <-timer.C:
 		return "", fmt.Errorf("no sign-in within %v", timeout)
 	case <-ctx.Done():
-		return "", ctx.Err()
+		select {
+		case r := <-cb.result:
+			return r.code, r.err
+		default:
+			return "", ctx.Err()
+		}
 	}
 }
 
