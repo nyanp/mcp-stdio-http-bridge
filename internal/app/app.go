@@ -37,7 +37,6 @@ const (
 	ExitUsage = 2
 )
 
-// IO is what the bridge reads and writes.
 type IO struct {
 	Stdin  io.ReadCloser
 	Stdout io.WriteCloser

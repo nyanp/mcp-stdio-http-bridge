@@ -17,7 +17,6 @@ import (
 	"strings"
 )
 
-// FileName is the name of the config file.
 const FileName = "mcp-bridge-config.json"
 
 // ExeDir returns the directory of the running executable, with symlinks

@@ -39,7 +39,7 @@ func TestWindowsRoute(t *testing.T) {
 		name   string
 		target string
 		win    fakeWinHTTP
-		source string
+		source Source
 		proxy  string
 	}{
 		{"no settings", "", fakeWinHTTP{}, "direct", ""},

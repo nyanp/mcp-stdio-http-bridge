@@ -30,7 +30,6 @@ type Proxy struct {
 	tunnels sync.WaitGroup
 }
 
-// Connect is one CONNECT request.
 type Connect struct {
 	Target        string
 	Authorization string
