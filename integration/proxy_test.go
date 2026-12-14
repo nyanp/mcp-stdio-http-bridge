@@ -112,6 +112,32 @@ func TestProxyFailuresAreClassified(t *testing.T) {
 	}
 }
 
+func TestProxyStatusTextIsNotLogged(t *testing.T) {
+	srv := mockmcp.New(t)
+	proxy := mockmcp.StartProxy(t)
+	proxy.SetRawReply(func(r *http.Request) string {
+		return "HTTP/1.1 502 rejected " + r.Header.Get("Proxy-Authorization") + "\r\nContent-Length: 0\r\n\r\n"
+	})
+	withUser, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withUser.User = url.UserPassword("proxy-account", "secret")
+	h := startBridge(t, binary("HTTPS_PROXY="+withUser.String()), onTestHost(t, srv.URL))
+	res := h.call(0, "initialize", initializeParams("2025-06-18"))
+
+	token := base64.StdEncoding.EncodeToString([]byte("proxy-account:secret"))
+	if e := wireError(res); e == nil || !strings.Contains(e.Message, "502") || strings.Contains(e.Message, token) {
+		t.Errorf("initialize error = %v, want the 502 status without the Proxy-Authorization echo", res.Error)
+	}
+	if got := h.errorClass(); got != "proxy" {
+		t.Errorf("class = %q, want proxy", got)
+	}
+	if log := h.logText(); strings.Contains(log, token) {
+		t.Errorf("log contains the Proxy-Authorization token:\n%s", log)
+	}
+}
+
 func onTestHost(t *testing.T, raw string) string {
 	t.Helper()
 	u, err := url.Parse(raw)

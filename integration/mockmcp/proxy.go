@@ -21,6 +21,7 @@ type Proxy struct {
 
 	mu      sync.Mutex
 	status  int
+	raw     func(*http.Request) string
 	closed  bool
 	conns   []net.Conn
 	tunnels sync.WaitGroup
@@ -58,6 +59,15 @@ func (p *Proxy) SetStatus(status int) {
 	p.status = status
 }
 
+// SetRawReply makes the proxy answer every CONNECT by writing reply(r) to
+// the connection and closing it. An empty reply closes the connection
+// without an answer.
+func (p *Proxy) SetRawReply(reply func(r *http.Request) string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.raw = reply
+}
+
 func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodConnect {
 		http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
@@ -65,10 +75,19 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Connects <- Connect{Target: r.Host, Authorization: r.Header.Get("Proxy-Authorization")}
 	p.mu.Lock()
-	status := p.status
+	status, raw := p.status, p.raw
 	p.mu.Unlock()
 	host, port, _ := net.SplitHostPort(r.Host)
 	switch {
+	case raw != nil:
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		io.WriteString(conn, raw(r))
+		conn.Close()
+		return
 	case status == http.StatusProxyAuthRequired:
 		w.Header().Set("Proxy-Authenticate", `Basic realm="mockmcp"`)
 		http.Error(w, http.StatusText(status), status)

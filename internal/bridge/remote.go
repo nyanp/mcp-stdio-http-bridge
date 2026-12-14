@@ -107,7 +107,7 @@ func checkProxyConnect(_ context.Context, _ *url.URL, _ *http.Request, resp *htt
 	case http.StatusProxyAuthRequired:
 		return ErrProxyAuthRequired
 	}
-	return fmt.Errorf("%w: %s", errProxyConnect, resp.Status)
+	return fmt.Errorf("%w: HTTP %d", errProxyConnect, resp.StatusCode)
 }
 
 func NewRemote(url string, client *http.Client, log *slog.Logger) *Remote {
