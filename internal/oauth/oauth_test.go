@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -363,5 +364,17 @@ func TestMetadataURLsAreValidated(t *testing.T) {
 	withQuery := &oauthex.AuthServerMeta{Issuer: "https://as.example", AuthorizationEndpoint: "https://as.example:8443/a?tenant=1", TokenEndpoint: "https://as.example/t?v=2"}
 	if err := checkASMeta(withQuery, withQuery.Issuer); err != nil {
 		t.Errorf("endpoints with a port and a query: %v", err)
+	}
+}
+
+func TestCallbackResultWinsOverCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 100 {
+		cb := &callback{result: make(chan callbackResult, 1)}
+		cb.result <- callbackResult{err: ErrSecurity}
+		if _, err := cb.wait(ctx, time.Minute); !errors.Is(err, ErrSecurity) {
+			t.Fatalf("wait = %v, want the callback's ErrSecurity", err)
+		}
 	}
 }
