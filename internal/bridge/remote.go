@@ -290,9 +290,12 @@ func (r *Remote) deliver(msg jsonrpc.Message) {
 	}
 }
 
+// post sends msg and handles the failure. Close cancels r.ctx once a
+// notification's status arrives, so the failure the status means can come
+// after the cancel. A fatal one still ends the connection.
 func (r *Remote) post(msg jsonrpc.Message, call *jsonrpc.Request, accepted func()) {
 	err := r.doPost(msg, call, accepted)
-	if err == nil || r.ctx.Err() != nil {
+	if err == nil || r.ctx.Err() != nil && !fatal(err) {
 		return
 	}
 	r.log.Warn("remote request failed", "msg", describe(msg), "err", err, classAttr(err))
