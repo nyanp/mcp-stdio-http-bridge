@@ -14,8 +14,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// dpapiFiles encrypts records with DPAPI for the current user and creates
-// the directory and files with a protected DACL that grants only that user.
 type dpapiFiles struct{}
 
 var platformFiles dpapiFiles
@@ -43,7 +41,15 @@ func (dpapiFiles) mkdir(dir string) error {
 	if err := os.MkdirAll(filepath.Dir(userDir), 0o755); err != nil {
 		return err
 	}
+	me, err := currentUserSID()
+	if err != nil {
+		return err
+	}
 	sa, err := currentUserOnly("OICI")
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sa.SecurityDescriptor.DACL()
 	if err != nil {
 		return err
 	}
@@ -52,8 +58,29 @@ func (dpapiFiles) mkdir(dir string) error {
 		if err != nil {
 			return err
 		}
-		if err := windows.CreateDirectory(p, sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		err = windows.CreateDirectory(p, sa)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 			return &os.PathError{Op: "mkdir", Path: d, Err: err}
+		}
+		sd, err := windows.GetNamedSecurityInfo(d, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+		if err != nil {
+			return &os.PathError{Op: "read the owner of", Path: d, Err: err}
+		}
+		owner, _, err := sd.Owner()
+		if err != nil {
+			return &os.PathError{Op: "read the owner of", Path: d, Err: err}
+		}
+		// An elevated process makes the Administrators group the owner of what
+		// it creates, and Administrators can take ownership of any folder anyway.
+		if !owner.Equals(me) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+			return fmt.Errorf("%s is owned by %s, not the current user; delete it and try again", d, owner)
+		}
+		if err := windows.SetNamedSecurityInfo(d, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+			return &os.PathError{Op: "restrict access to", Path: d, Err: err}
 		}
 	}
 	return nil
@@ -92,8 +119,6 @@ func (dpapiFiles) write(path string, data []byte) error {
 	return err
 }
 
-// currentUserOnly returns attributes whose protected DACL grants full access
-// to the current user and nobody else. inherit is the ACE inheritance flags.
 func currentUserOnly(inherit string) (*windows.SecurityAttributes, error) {
 	sid, err := currentUser()
 	if err != nil {
@@ -109,13 +134,20 @@ func currentUserOnly(inherit string) (*windows.SecurityAttributes, error) {
 	}, nil
 }
 
-// currentUser returns the current user's SID string.
 func currentUser() (string, error) {
+	sid, err := currentUserSID()
+	if err != nil {
+		return "", err
+	}
+	return sid.String(), nil
+}
+
+func currentUserSID() (*windows.SID, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return "", fmt.Errorf("current user: %w", err)
+		return nil, fmt.Errorf("current user: %w", err)
 	}
-	return user.User.Sid.String(), nil
+	return user.User.Sid, nil
 }
 
 func blob(b []byte) *windows.DataBlob {

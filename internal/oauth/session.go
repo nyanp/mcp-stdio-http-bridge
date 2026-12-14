@@ -25,19 +25,14 @@ import (
 // issuer. The bridge stops instead of retrying.
 var ErrSecurity = errors.New("security check failed")
 
-// refreshMargin is how long before expiry a token is refreshed.
 const refreshMargin = 60 * time.Second
 
-// record is what the bridge saves for one server URL. It belongs to one
-// authorization server, so a different issuer discards the client and token.
 type record struct {
-	Issuer        string `json:"issuer,omitempty"`
-	TokenEndpoint string `json:"token_endpoint,omitempty"`
-	// Resource is the RFC 8707 resource indicator. It is empty when the
-	// server has no protected resource metadata.
-	Resource string      `json:"resource,omitempty"`
-	Client   *clientInfo `json:"client,omitempty"`
-	Token    *token      `json:"token,omitempty"`
+	Issuer        string      `json:"issuer,omitempty"`
+	TokenEndpoint string      `json:"token_endpoint,omitempty"`
+	Resource      string      `json:"resource,omitempty"`
+	Client        *clientInfo `json:"client,omitempty"`
+	Token         *token      `json:"token,omitempty"`
 }
 
 type clientKind string
@@ -48,14 +43,12 @@ const (
 )
 
 type clientInfo struct {
-	Kind clientKind `json:"kind"`
-	ID   string     `json:"id"`
-	// Secret is set only when the authorization server issued one.
-	Secret       string   `json:"secret,omitempty"`
-	AuthMethod   string   `json:"token_endpoint_auth_method"`
-	RedirectURIs []string `json:"redirect_uris"`
-	// Scope is the scope the registration response granted.
-	Scope string `json:"scope,omitempty"`
+	Kind         clientKind `json:"kind"`
+	ID           string     `json:"id"`
+	Secret       string     `json:"secret,omitempty"`
+	AuthMethod   string     `json:"token_endpoint_auth_method"`
+	RedirectURIs []string   `json:"redirect_uris"`
+	Scope        string     `json:"scope,omitempty"`
 }
 
 type token struct {
@@ -95,17 +88,13 @@ type Session struct {
 	http *http.Client
 	log  *slog.Logger
 
-	mu  sync.Mutex
-	rec record
-	// gen counts the tokens the session has obtained. A request rejected
-	// with generation g needs a recovery only while gen is still g.
-	gen          uint64
+	mu           sync.Mutex
+	rec          record
+	tokenGen     uint64
 	refreshTried bool
 	signInGen    uint64
 	flight       *flight
-	// failed latches a failed browser sign-in, so no other browser opens
-	// until the bridge restarts.
-	failed error
+	latched      error
 }
 
 type flight struct {
@@ -115,7 +104,6 @@ type flight struct {
 	canceled    bool
 }
 
-// demand is what a rejected request needs from the session.
 type demand struct {
 	interactive bool
 	stepUp      bool
@@ -142,15 +130,13 @@ func NewSession(httpClient *http.Client, opts Options) *Session {
 	return s
 }
 
-// bearer returns the access token to send and its generation. It refreshes
-// first when the token expires within refreshMargin.
 func (s *Session) bearer(ctx context.Context) (string, uint64) {
 	s.mu.Lock()
-	tok, gen := s.rec.Token, s.gen
+	tok, gen := s.rec.Token, s.tokenGen
 	due := tok != nil && tok.Refresh != "" && !tok.Expiry.IsZero() && time.Until(tok.Expiry) < refreshMargin && !s.refreshTried
 	s.mu.Unlock()
 	if due {
-		s.recover(ctx, gen, demand{})
+		s.advance(ctx, gen, demand{})
 	}
 	return s.current()
 }
@@ -159,13 +145,11 @@ func (s *Session) current() (string, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.rec.Token == nil {
-		return "", s.gen
+		return "", s.tokenGen
 	}
-	return s.rec.Token.Access, s.gen
+	return s.rec.Token.Access, s.tokenGen
 }
 
-// demandFor returns what resp asks of the session, if anything. DELETE ends
-// the MCP session on shutdown, so it never triggers a recovery.
 func (s *Session) demandFor(req *http.Request, resp *http.Response) (demand, bool) {
 	if req.Method == http.MethodDelete {
 		return demand{}, false
@@ -183,8 +167,6 @@ func (s *Session) demandFor(req *http.Request, resp *http.Response) (demand, boo
 	return demand{}, false
 }
 
-// granted reports whether the current token already has every scope, in
-// which case a step-up cannot help.
 func (s *Session) granted(scope []string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -200,12 +182,10 @@ func (s *Session) granted(scope []string) bool {
 	return true
 }
 
-// recover brings the session past token generation gen. It joins the
-// recovery in flight, or runs one in the caller's goroutine with ctx.
-func (s *Session) recover(ctx context.Context, gen uint64, d demand) error {
+func (s *Session) advance(ctx context.Context, gen uint64, d demand) error {
 	for {
 		s.mu.Lock()
-		if s.gen != gen {
+		if s.tokenGen != gen {
 			s.mu.Unlock()
 			return nil
 		}
@@ -237,7 +217,7 @@ func (s *Session) recover(ctx context.Context, gen uint64, d demand) error {
 
 func (s *Session) run(ctx context.Context, d demand) error {
 	s.mu.Lock()
-	rec, failed := s.rec, s.failed
+	rec, failed := s.rec, s.latched
 	refresh := !d.stepUp && !s.refreshTried && rec.Token != nil && rec.Token.Refresh != "" && rec.Client != nil
 	if refresh {
 		s.refreshTried = true
@@ -277,13 +257,11 @@ func (s *Session) run(ctx context.Context, d demand) error {
 	return err
 }
 
-// rejected latches a failure when the server rejects the token a browser
-// sign-in just produced, so that each later request does not open a browser.
-func (s *Session) rejected(gen uint64) {
+func (s *Session) latchIfSignInRejected(gen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if gen != 0 && gen == s.signInGen && s.failed == nil {
-		s.failed = errors.New("the server rejected the access token from a new sign-in; restart the MCP server in Claude Desktop to try again")
+	if gen != 0 && gen == s.signInGen && s.latched == nil {
+		s.latched = errors.New("the server rejected the access token from a new sign-in; restart the MCP server in Claude Desktop to try again")
 		s.log.Error("the server rejected the access token from a new sign-in; no new browser opens until the bridge restarts")
 	}
 }
@@ -291,10 +269,10 @@ func (s *Session) rejected(gen uint64) {
 func (s *Session) latch(err error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.failed == nil {
-		s.failed = err
+	if s.latched == nil {
+		s.latched = err
 	}
-	return s.failed
+	return s.latched
 }
 
 func (s *Session) refresh(ctx context.Context, rec record) error {
@@ -330,10 +308,10 @@ func (s *Session) setToken(tok *token, signedIn bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rec.Token = tok
-	s.gen++
+	s.tokenGen++
 	s.refreshTried = false
 	if signedIn {
-		s.signInGen = s.gen
+		s.signInGen = s.tokenGen
 	}
 	s.saveLocked()
 }

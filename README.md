@@ -11,25 +11,27 @@ When the server requires OAuth, the bridge signs in through the default browser,
 ```sh
 scripts/ci.sh build        # dist/mcp-bridge.exe for windows/amd64
 scripts/ci.sh test         # unit and integration tests
-scripts/ci.sh check        # gofmt, go mod tidy, vet, staticcheck, govulncheck, licenses
+scripts/ci.sh check        # gofmt, go mod tidy, vet, System32-only DLL loads, staticcheck, govulncheck, licenses
 scripts/ci.sh test-race    # needs a C compiler, for example CC="zig cc"
 scripts/ci.sh dist         # reproducible build, binary govulncheck, CycloneDX SBOM, SHA256SUMS
 ```
 
-Add the binary to `claude_desktop_config.json`:
+Put `mcp-bridge.exe` in a folder you can write to, and add it to `claude_desktop_config.json`:
 
 ```json
-{"mcpServers": {"my-product": {"command": "C:\\Program Files\\ExampleCo\\McpBridge\\mcp-bridge.exe"}}}
+{"mcpServers": {"my-product": {"command": "C:\\Users\\you\\mcp-bridge\\mcp-bridge.exe"}}}
 ```
+
+Logs and other data go to `mcp-bridge-data\<user SID>\` in the executable's folder, and only that user can open them. The bridge exits with an error if it cannot create that folder.
 
 Flags:
 
 - `--config PATH` reads this config file.
-- `--log-file PATH` writes logs here. The default is `%LocalAppData%\ExampleCo\McpBridge\logs\mcp-bridge.log`. `ExampleCo` is a placeholder for the company name.
+- `--log-file PATH` writes logs here. The default is `mcp-bridge-data\<user SID>\logs\mcp-bridge.log` in the executable's folder.
 - `--debug` logs the method and ID of each message. It never logs parameters or results.
 - `--version` prints the version, commit, build time, Go version, and tested MCP protocol versions.
 - `--auth-timeout DURATION` limits how long a browser sign-in may take. The default is `5m`. After a failed sign-in, the bridge opens no browser again until it restarts.
-- `--reset-auth` deletes the saved sign-in for the configured server and exits. Sign-ins are saved per server URL in `mcp-bridge-data\<user SID>\auth` next to the executable, encrypted with DPAPI for the current user. Only that user can open the folder. If the executable's folder is read-only, the bridge cannot save sign-ins, signs in again at each start, and logs which folder it could not create.
+- `--reset-auth` deletes the saved sign-in for the configured server and exits. Sign-ins are saved per server URL in `mcp-bridge-data\<user SID>\auth` next to the executable, encrypted with DPAPI for the current user.
 
 stdout carries only MCP messages. The bridge exits with 0 when stdin closes, 1 on a config error, a fatal remote error, or a sign-in that fails a security check, and 2 on bad arguments.
 

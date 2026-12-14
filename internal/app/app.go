@@ -58,7 +58,7 @@ func Run(ctx context.Context, args []string, std IO) int {
 	fs.SetOutput(std.Stderr)
 	showVersion := fs.Bool("version", false, "print version information and exit")
 	configPath := fs.String("config", "", "path to the config file (default: "+config.FileName+" next to the executable, then in the home directory)")
-	logPath := fs.String("log-file", "", "path to the log file (default: "+config.DefaultLogPath()+")")
+	logPath := fs.String("log-file", "", "path to the log file (default: "+filepath.Join("mcp-bridge-data", "<user id>", "logs", "mcp-bridge.log")+" in the executable's directory)")
 	debugLog := fs.Bool("debug", false, "log the method and ID of every relayed message")
 	resetAuth := fs.Bool("reset-auth", false, "delete the saved sign-in for the configured server and exit")
 	authTimeout := fs.Duration("auth-timeout", 5*time.Minute, "how long to wait for the browser sign-in")
@@ -84,6 +84,14 @@ func Run(ctx context.Context, args []string, std IO) int {
 		return resetSignIn(*configPath, std)
 	}
 
+	if *logPath == "" {
+		dir, err := dataDir()
+		if err != nil {
+			fmt.Fprintf(std.Stderr, "mcp-bridge: %v; put mcp-bridge.exe in a folder you can write to, or pass --log-file\n", err)
+			return ExitError
+		}
+		*logPath = filepath.Join(dir, "logs", "mcp-bridge.log")
+	}
 	log, closeLog, err := openLog(*logPath, *debugLog)
 	if err != nil {
 		fmt.Fprintf(std.Stderr, "mcp-bridge: open log: %v\n", err)
@@ -145,8 +153,6 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	return err
 }
 
-// loadConfig loads the config at path, or at config.DefaultPath() when path
-// is empty, and returns the path it read.
 func loadConfig(path string) (string, config.Config, error) {
 	if path == "" {
 		p, err := config.DefaultPath()
@@ -189,10 +195,15 @@ func resetSignIn(configPath string, std IO) int {
 	return ExitOK
 }
 
-func openLog(path string, debugLevel bool) (*slog.Logger, func(), error) {
-	if path == "" {
-		path = config.DefaultLogPath()
+func dataDir() (string, error) {
+	exeDir, err := config.ExeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot create data directory: %w", err)
 	}
+	return config.DataDir(exeDir)
+}
+
+func openLog(path string, debugLevel bool) (*slog.Logger, func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, nil, err
 	}

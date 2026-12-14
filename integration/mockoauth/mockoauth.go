@@ -132,7 +132,8 @@ func (s *Server) ResetMetadata() {
 	}
 }
 
-// EditMetadata changes the authorization server metadata.
+// EditMetadata changes the authorization server metadata. Metadata left
+// empty is not found.
 func (s *Server) EditMetadata(edit func(map[string]any)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -275,6 +276,10 @@ func (s *Server) serveMetadata(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, s.Origin+"/.well-known/elsewhere", http.StatusFound)
 		return
 	}
+	if len(meta) == 0 {
+		http.NotFound(w, r)
+		return
+	}
 	writeJSON(w, http.StatusOK, meta)
 }
 
@@ -407,7 +412,6 @@ func (s *Server) serveToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant", "error_description": "the grant is invalid"})
 }
 
-// authenticate checks the client with the method it registered.
 func (s *Server) authenticate(r *http.Request) (string, bool) {
 	if id, secret, ok := r.BasicAuth(); ok {
 		id, _ = url.QueryUnescape(id)

@@ -21,19 +21,25 @@ import (
 // FileName is the name of the config file.
 const FileName = "mcp-bridge-config.json"
 
-var appDir = filepath.Join("ExampleCo", "McpBridge")
+// ExeDir returns the directory of the running executable, with symlinks
+// resolved.
+func ExeDir() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return "", err
+	}
+	return filepath.Dir(exe), nil
+}
 
 // DefaultPath returns the config file to read when no path is given: FileName
 // in the executable's directory if it exists, and otherwise FileName in the
 // user's home directory. A file that exists but cannot be read still wins, so
 // Load reports it instead of the bridge reading another file.
 func DefaultPath() (string, error) {
-	var exeDir string
-	if exe, err := os.Executable(); err == nil {
-		if exe, err = filepath.EvalSymlinks(exe); err == nil {
-			exeDir = filepath.Dir(exe)
-		}
-	}
+	exeDir, _ := ExeDir()
 	home, _ := os.UserHomeDir()
 	return find(exeDir, home)
 }
@@ -53,19 +59,30 @@ func find(exeDir, home string) (string, error) {
 	return "", fmt.Errorf("no config file: searched %s", strings.Join(searched, " and "))
 }
 
-// DefaultLogPath returns the per-user log file path.
-func DefaultLogPath() string {
-	return filepath.Join(localAppData(), appDir, "logs", "mcp-bridge.log")
+// DataDir returns <exe dir>/mcp-bridge-data/<user id>/, creating it with
+// access restricted to the current user. The user id is the current user's
+// SID on Windows and the numeric uid elsewhere. Every call restricts the
+// directory again, even when it already exists.
+func DataDir(exeDir string) (string, error) {
+	id, err := userID()
+	if err != nil {
+		return "", fmt.Errorf("cannot create data directory in %s: current user: %w", exeDir, err)
+	}
+	dir := filepath.Join(exeDir, "mcp-bridge-data", id)
+	if err := makeUserDir(dir); err != nil {
+		return "", fmt.Errorf("cannot create data directory %s: %w", dir, err)
+	}
+	return dir, nil
 }
 
-func localAppData() string {
-	if d := os.Getenv("LOCALAPPDATA"); d != "" {
-		return d
+func makeUserDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
 	}
-	if d, err := os.UserConfigDir(); err == nil {
-		return d
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
 	}
-	return "."
+	return restrictToUser(dir)
 }
 
 // Transport is how the bridge talks to the server.
@@ -241,32 +258,41 @@ func loadRootCAs(path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+// ParseHTTPSURL accepts an absolute https URL with a host, a port of
+// 1-65535 if it has one, no user info, and no fragment. A query is allowed.
+// Its errors never quote raw.
+func ParseHTTPSURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil:
+		return nil, errors.Unwrap(err) // the *url.Error quotes raw
+	case u.Scheme != "https":
+		return nil, errors.New("scheme must be https")
+	case u.Opaque != "":
+		return nil, errors.New("must be hierarchical")
+	case u.Hostname() == "":
+		return nil, errors.New("missing host")
+	case strings.HasSuffix(u.Host, ":") || !validPort(u.Port()):
+		return nil, errors.New("port must be 1-65535")
+	case u.User != nil:
+		return nil, errors.New("user info is not allowed")
+	case strings.Contains(raw, "#"):
+		return nil, errors.New("fragment is not allowed")
+	}
+	return u, nil
+}
+
 // ErrInvalidServerURL is wrapped by every ParseServerURL failure.
 var ErrInvalidServerURL = errors.New("invalid server URL")
 
-// ParseServerURL accepts an absolute https URL with a host, an optional port,
-// and an optional path. It rejects user info, query strings, fragments, and
-// any other scheme.
+// ParseServerURL accepts what ParseHTTPSURL accepts, without a query.
 func ParseServerURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidServerURL, err)
-	}
+	u, err := ParseHTTPSURL(raw)
 	switch {
-	case u.Scheme != "https":
-		return nil, fmt.Errorf("%w: scheme must be https", ErrInvalidServerURL)
-	case u.Opaque != "":
-		return nil, fmt.Errorf("%w: must be hierarchical", ErrInvalidServerURL)
-	case u.Hostname() == "":
-		return nil, fmt.Errorf("%w: missing host", ErrInvalidServerURL)
-	case strings.HasSuffix(u.Host, ":") || !validPort(u.Port()):
-		return nil, fmt.Errorf("%w: port must be 1-65535", ErrInvalidServerURL)
-	case u.User != nil:
-		return nil, fmt.Errorf("%w: user info is not allowed", ErrInvalidServerURL)
+	case err != nil:
+		return nil, fmt.Errorf("%w: %w", ErrInvalidServerURL, err)
 	case u.RawQuery != "" || u.ForceQuery:
 		return nil, fmt.Errorf("%w: query is not allowed", ErrInvalidServerURL)
-	case u.Fragment != "" || u.RawFragment != "" || bytes.ContainsRune([]byte(raw), '#'):
-		return nil, fmt.Errorf("%w: fragment is not allowed", ErrInvalidServerURL)
 	}
 	return u, nil
 }
@@ -276,24 +302,13 @@ func ParseServerURL(raw string) (*url.URL, error) {
 var ErrInvalidClientMetadataURL = errors.New("invalid client metadata URL")
 
 // ParseClientMetadataURL accepts a URL that can serve as an OAuth client ID
-// metadata document: https, a host, a path other than "/", no user info, no
-// fragment, and no "." or ".." path segments. A query is allowed.
+// metadata document: what ParseHTTPSURL accepts, with a path other than "/"
+// and no "." or ".." path segments.
 func ParseClientMetadataURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidClientMetadataURL, err)
-	}
+	u, err := ParseHTTPSURL(raw)
 	switch {
-	case u.Scheme != "https":
-		return nil, fmt.Errorf("%w: scheme must be https", ErrInvalidClientMetadataURL)
-	case u.Opaque != "" || u.Hostname() == "":
-		return nil, fmt.Errorf("%w: missing host", ErrInvalidClientMetadataURL)
-	case strings.HasSuffix(u.Host, ":") || !validPort(u.Port()):
-		return nil, fmt.Errorf("%w: port must be 1-65535", ErrInvalidClientMetadataURL)
-	case u.User != nil:
-		return nil, fmt.Errorf("%w: user info is not allowed", ErrInvalidClientMetadataURL)
-	case u.Fragment != "" || strings.Contains(raw, "#"):
-		return nil, fmt.Errorf("%w: fragment is not allowed", ErrInvalidClientMetadataURL)
+	case err != nil:
+		return nil, fmt.Errorf("%w: %w", ErrInvalidClientMetadataURL, err)
 	case u.Path == "" || u.Path == "/":
 		return nil, fmt.Errorf("%w: path is required", ErrInvalidClientMetadataURL)
 	case slices.ContainsFunc(strings.Split(u.Path, "/"), func(s string) bool { return s == "." || s == ".." }):

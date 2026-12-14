@@ -70,9 +70,6 @@ func TestCheckASMeta(t *testing.T) {
 	if err := checkASMeta(valid(), issuer); err != nil {
 		t.Fatalf("valid metadata: %v", err)
 	}
-	if err := checkASMeta(valid(), issuer+"/"); err != nil {
-		t.Errorf("trailing slash on the issuer: %v", err)
-	}
 	cases := map[string]struct {
 		edit     func(*oauthex.AuthServerMeta)
 		security bool
@@ -80,6 +77,7 @@ func TestCheckASMeta(t *testing.T) {
 	}{
 		"other issuer":              {func(m *oauthex.AuthServerMeta) { m.Issuer = "https://evil.example.com/tenant" }, true, false},
 		"issuer with another path":  {func(m *oauthex.AuthServerMeta) { m.Issuer = "https://auth.example.com" }, true, false},
+		"issuer with a slash added": {func(m *oauthex.AuthServerMeta) { m.Issuer = issuer + "/" }, true, false},
 		"http authorization":        {func(m *oauthex.AuthServerMeta) { m.AuthorizationEndpoint = "http://auth.example.com/a" }, false, false},
 		"http token":                {func(m *oauthex.AuthServerMeta) { m.TokenEndpoint = "http://auth.example.com/t" }, false, false},
 		"http registration":         {func(m *oauthex.AuthServerMeta) { m.RegistrationEndpoint = "http://auth.example.com/r" }, false, false},
@@ -185,6 +183,7 @@ func TestRequestTokenKeepsResponseBodiesOutOfErrors(t *testing.T) {
 		{200, `{"access_token":"SECRET-BODY","token_type":"mac"}`, ""},
 		{200, `{"token_type":"Bearer","refresh_token":"SECRET-BODY"}`, ""},
 		{200, `SECRET-BODY`, ""},
+		{200, `{"access_token":"SECRET-BODY","token_type":"bearer"}{"access_token":"other"}`, ""},
 	}
 	for _, c := range cases {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -276,5 +275,93 @@ func TestRejectedRequestWithoutReplayableBodyIsReturned(t *testing.T) {
 		if resp.StatusCode != http.StatusUnauthorized {
 			t.Errorf("%s: status %d, want the 401 as is", method, resp.StatusCode)
 		}
+	}
+}
+
+func TestGetJSONAcceptsOnlyOneDocumentWithinTheLimit(t *testing.T) {
+	const doc = `{"issuer":"https://example.org"}`
+	cases := map[string]struct {
+		body string
+		ok   bool
+	}{
+		"document":                {doc, true},
+		"trailing whitespace":     {doc + " \r\n\t", true},
+		"document at the limit":   {doc + strings.Repeat(" ", maxResponseBytes-len(doc)), true},
+		"second document":         {doc + "{}", false},
+		"trailing garbage":        {doc + "x", false},
+		"document past the limit": {doc + strings.Repeat(" ", maxResponseBytes-len(doc)+1), false},
+	}
+	for name, c := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, c.body)
+		}))
+		var m oauthex.AuthServerMeta
+		found, err := getJSON(t.Context(), srv.Client(), srv.URL, &m)
+		srv.Close()
+		if found != c.ok || (err == nil) != c.ok {
+			t.Errorf("%s: getJSON = %v, %v; want ok=%v", name, found, err, c.ok)
+		}
+	}
+}
+
+func TestFetchASMetaWithoutMetadataFails(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	for _, issuer := range []string{srv.URL, srv.URL + "/tenant"} {
+		if meta, err := fetchASMeta(t.Context(), srv.Client(), issuer); err == nil {
+			t.Errorf("fetchASMeta(%s) = %+v, want an error", issuer, meta)
+		}
+	}
+}
+
+func TestMetadataURLsAreValidated(t *testing.T) {
+	server, _ := url.Parse("https://mcp.example.com/mcp")
+	check := map[string]func(bad string) error{
+		"issuer": func(bad string) error {
+			return checkASMeta(&oauthex.AuthServerMeta{Issuer: bad, AuthorizationEndpoint: "https://as.example/a", TokenEndpoint: "https://as.example/t"}, bad)
+		},
+		"authorization_endpoint": func(bad string) error {
+			return checkASMeta(&oauthex.AuthServerMeta{Issuer: "https://as.example", AuthorizationEndpoint: bad, TokenEndpoint: "https://as.example/t"}, "https://as.example")
+		},
+		"token_endpoint": func(bad string) error {
+			return checkASMeta(&oauthex.AuthServerMeta{Issuer: "https://as.example", AuthorizationEndpoint: "https://as.example/a", TokenEndpoint: bad}, "https://as.example")
+		},
+		"registration_endpoint": func(bad string) error {
+			return checkASMeta(&oauthex.AuthServerMeta{Issuer: "https://as.example", AuthorizationEndpoint: "https://as.example/a", TokenEndpoint: "https://as.example/t", RegistrationEndpoint: bad}, "https://as.example")
+		},
+		"authorization_servers": func(bad string) error {
+			return checkPRM(server, &oauthex.ProtectedResourceMetadata{Resource: server.String(), AuthorizationServers: []string{bad}})
+		},
+		"resource_metadata": func(bad string) error {
+			offline := &http.Client{Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return nil, errors.New("offline") }}}
+			_, err := fetchPRM(t.Context(), offline, server, bad)
+			return err
+		},
+	}
+	for field, check := range check {
+		for _, bad := range []string{
+			"https://as.example:65536/x",
+			"https://as.example:0/x",
+			"https://as.example:/x",
+			"https:///x",
+			"https://user@as.example/x",
+			"https://as.example/x#",
+			"http://as.example/x?client_secret=TEST_SECRET",
+		} {
+			err := check(bad)
+			switch {
+			case err == nil:
+				t.Errorf("%s %s: accepted", field, bad)
+			case strings.Contains(err.Error(), "TEST_SECRET"):
+				t.Errorf("%s %s: error %q quotes the query", field, bad, err)
+			case !strings.Contains(err.Error(), field):
+				t.Errorf("%s %s: error %q does not name the field", field, bad, err)
+			}
+		}
+	}
+	withQuery := &oauthex.AuthServerMeta{Issuer: "https://as.example", AuthorizationEndpoint: "https://as.example:8443/a?tenant=1", TokenEndpoint: "https://as.example/t?v=2"}
+	if err := checkASMeta(withQuery, withQuery.Issuer); err != nil {
+		t.Errorf("endpoints with a port and a query: %v", err)
 	}
 }

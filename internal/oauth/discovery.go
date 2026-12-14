@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
+	"github.com/nyanp/mcp-stdio-http-bridge/internal/config"
 )
 
 const (
@@ -22,9 +23,7 @@ const (
 )
 
 type discovery struct {
-	resource string
-	// prmScopes is nil when the protected resource metadata has no
-	// scopes_supported, and empty when it lists none.
+	resource  string
 	prmScopes []string
 	meta      *oauthex.AuthServerMeta
 }
@@ -81,9 +80,6 @@ func fetchPRM(ctx context.Context, hc *http.Client, server *url.URL, advertised 
 	return nil, nil
 }
 
-// fetchASMeta tries the RFC 8414 and OpenID Connect locations for issuer.
-// With no metadata it falls back, as mcp-remote does, to /authorize, /token,
-// and /register on the issuer's origin.
 func fetchASMeta(ctx context.Context, hc *http.Client, issuer string) (*oauthex.AuthServerMeta, error) {
 	u, err := url.Parse(issuer)
 	if err != nil {
@@ -108,17 +104,12 @@ func fetchASMeta(ctx context.Context, hc *http.Client, issuer string) (*oauthex.
 			return &meta, nil
 		}
 	}
-	return &oauthex.AuthServerMeta{
-		Issuer:                issuer,
-		AuthorizationEndpoint: base + "/authorize",
-		TokenEndpoint:         base + "/token",
-		RegistrationEndpoint:  base + "/register",
-	}, nil
+	return nil, fmt.Errorf("no authorization server metadata for %s", issuer)
 }
 
-// getJSON fetches rawURL into v. It reports false for a 4xx status, which
-// means the document does not exist there. hc refuses redirects.
 func getJSON(ctx context.Context, hc *http.Client, rawURL string, v any) (bool, error) {
+	noRedirect := *hc
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("redirects are not allowed") }
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -126,7 +117,7 @@ func getJSON(ctx context.Context, hc *http.Client, rawURL string, v any) (bool, 
 		return false, err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := hc.Do(req)
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		return false, err
 	}
@@ -140,10 +131,21 @@ func getJSON(ctx context.Context, hc *http.Client, rawURL string, v any) (bool, 
 	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt != "application/json" {
 		return false, fmt.Errorf("GET %s: content type %q is not application/json", rawURL, mt)
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(v); err != nil {
+	if err := readJSON(resp.Body, v); err != nil {
 		return false, fmt.Errorf("GET %s: %w", rawURL, err)
 	}
 	return true, nil
+}
+
+func readJSON(r io.Reader, v any) error {
+	data, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxResponseBytes {
+		return fmt.Errorf("the response is larger than %d bytes", maxResponseBytes)
+	}
+	return json.Unmarshal(data, v)
 }
 
 func checkPRM(server *url.URL, prm *oauthex.ProtectedResourceMetadata) error {
@@ -154,7 +156,7 @@ func checkPRM(server *url.URL, prm *oauthex.ProtectedResourceMetadata) error {
 	if len(prm.AuthorizationServers) == 0 {
 		return errors.New("protected resource metadata lists no authorization_servers")
 	}
-	return requireHTTPS("authorization server", prm.AuthorizationServers[0])
+	return requireHTTPS("authorization_servers", prm.AuthorizationServers[0])
 }
 
 // resourceCovers is mcp-remote's resource check: the same origin, and a path
@@ -167,8 +169,10 @@ func resourceCovers(resource, server *url.URL) bool {
 	return strings.HasPrefix(withSlash(server.Path), withSlash(resource.Path))
 }
 
+// checkASMeta requires the metadata's issuer to equal issuer exactly, as RFC
+// 8414 section 3.3 says. mcp-remote ignores a trailing slash.
 func checkASMeta(meta *oauthex.AuthServerMeta, issuer string) error {
-	if strings.TrimSuffix(meta.Issuer, "/") != strings.TrimSuffix(issuer, "/") {
+	if meta.Issuer != issuer {
 		return fmt.Errorf("%w: authorization server metadata names issuer %q, not %q", ErrSecurity, meta.Issuer, issuer)
 	}
 	for _, e := range []struct{ name, url string }{
@@ -194,9 +198,8 @@ func checkASMeta(meta *oauthex.AuthServerMeta, issuer string) error {
 }
 
 func requireHTTPS(name, raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
-		return fmt.Errorf("%s %q is not an https URL", name, raw)
+	if _, err := config.ParseHTTPSURL(raw); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
 }

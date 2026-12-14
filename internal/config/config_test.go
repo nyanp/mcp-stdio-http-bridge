@@ -272,6 +272,29 @@ func TestFind(t *testing.T) {
 	})
 }
 
+func TestDataDir(t *testing.T) {
+	exeDir := t.TempDir()
+	want := filepath.Join(exeDir, "mcp-bridge-data", currentUserID(t))
+	if dir, err := DataDir(exeDir); dir != want || err != nil {
+		t.Fatalf("DataDir = %q, %v; want %q", dir, err, want)
+	}
+	checkPrivate(t, want)
+
+	loosen(t, want)
+	if dir, err := DataDir(exeDir); dir != want || err != nil {
+		t.Fatalf("second DataDir = %q, %v; want %q", dir, err, want)
+	}
+	checkPrivate(t, want)
+}
+
+func TestDataDirUnwritable(t *testing.T) {
+	exeDir := t.TempDir()
+	denyWrite(t, exeDir)
+	if dir, err := DataDir(exeDir); err == nil {
+		t.Errorf("DataDir = %q, want an error", dir)
+	}
+}
+
 func writeFile(t *testing.T, body string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "config.json")
@@ -305,4 +328,21 @@ func newCA(t *testing.T) (*x509.Certificate, []byte) {
 		t.Fatal(err)
 	}
 	return cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestParseHTTPSURLErrorsDoNotQuoteTheURL(t *testing.T) {
+	for _, raw := range []string{
+		"https://example.com:65536/a?secret=TEST_SECRET",
+		"http://example.com/a?secret=TEST_SECRET",
+		"https://example.com/a?secret=TEST_SECRET#f",
+		"https://exa mple.com/a?secret=TEST_SECRET",
+		"https://example.com/a?secret=TEST_SECRET\x7f",
+	} {
+		if _, err := ParseHTTPSURL(raw); err == nil || strings.Contains(err.Error(), "TEST_SECRET") {
+			t.Errorf("ParseHTTPSURL(%q) = %v, want an error without the query", raw, err)
+		}
+	}
+	if _, err := ParseHTTPSURL("https://example.com:8443/a?b=c"); err != nil {
+		t.Errorf("a port and a query: %v", err)
+	}
 }

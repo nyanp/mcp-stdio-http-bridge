@@ -5,14 +5,8 @@ package tokenstore
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 )
 
-func currentUser() (string, error) { return strconv.Itoa(os.Getuid()), nil }
-
-// insecurePlaintextFiles keeps records unencrypted in mode 0600 files. It
-// exists so tests and development builds run outside Windows. The Windows
-// build, the only one that ships, never compiles it.
 type insecurePlaintextFiles struct{}
 
 var platformFiles insecurePlaintextFiles
@@ -25,7 +19,15 @@ func (insecurePlaintextFiles) mkdir(dir string) error {
 	if err := os.MkdirAll(filepath.Dir(filepath.Dir(dir)), 0o755); err != nil {
 		return err
 	}
-	return os.MkdirAll(dir, 0o700)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		if err := os.Chmod(d, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (insecurePlaintextFiles) write(path string, data []byte) error {
