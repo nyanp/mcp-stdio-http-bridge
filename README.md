@@ -58,3 +58,7 @@ The bridge uses `HTTPS_PROXY` and `NO_PROXY` if `HTTPS_PROXY` is set, and otherw
 - `auto` (default) sends `initialize` as Streamable HTTP. If the server answers with a 4xx status other than 401 or 403, the bridge opens an SSE stream at the same URL instead. The log names the transport it chose.
 - `streamable-http` uses only Streamable HTTP.
 - `sse` uses only the HTTP+SSE transport. The bridge posts messages only to an `https` URL on the same host and port as `server_url`. If the SSE stream ends, the bridge fails open requests and exits with 1.
+
+## License
+
+MIT
