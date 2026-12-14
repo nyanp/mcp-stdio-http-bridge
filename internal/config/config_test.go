@@ -222,6 +222,24 @@ func TestDataDir(t *testing.T) {
 	checkPrivate(t, want)
 }
 
+func TestDataDirRefusesLinks(t *testing.T) {
+	for kind, plant := range linkKinds {
+		t.Run(kind, func(t *testing.T) {
+			exeDir, target := t.TempDir(), t.TempDir()
+			loosen(t, target)
+			link := filepath.Join(exeDir, "mcp-bridge-data", currentUserID(t))
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			plant(t, link, target)
+			if dir, err := DataDir(exeDir); err == nil || !strings.Contains(err.Error(), "cannot create data directory "+link) {
+				t.Errorf("DataDir = %q, %v; want the data directory error", dir, err)
+			}
+			checkLoose(t, target)
+		})
+	}
+}
+
 func TestDataDirUnwritable(t *testing.T) {
 	exeDir := t.TempDir()
 	denyWrite(t, exeDir)

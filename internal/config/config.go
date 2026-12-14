@@ -61,7 +61,9 @@ func find(exeDir, home string) (string, error) {
 // DataDir returns <exe dir>/mcp-bridge-data/<user id>/, creating it with
 // access restricted to the current user. The user id is the current user's
 // SID on Windows and the numeric uid elsewhere. Every call restricts the
-// directory again, even when it already exists.
+// directory again, even when it already exists. It refuses a directory that
+// is a link or junction, or that another user owns, before it changes any
+// permissions.
 func DataDir(exeDir string) (string, error) {
 	id, err := userID()
 	if err != nil {
@@ -79,6 +81,16 @@ func makeUserDir(dir string) error {
 		return err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Type() != fs.ModeDir {
+		return errors.New("it is a link, not a directory")
+	}
+	if err := checkOwner(dir, fi); err != nil {
 		return err
 	}
 	return restrictToUser(dir)

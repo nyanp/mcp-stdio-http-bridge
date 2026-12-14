@@ -21,6 +21,25 @@ func checkPrivate(t *testing.T, dir string) {
 	}
 }
 
+var linkKinds = map[string]func(t *testing.T, link, target string){
+	"symlink": func(t *testing.T, link, target string) {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	},
+}
+
+func checkLoose(t *testing.T, dir string) {
+	t.Helper()
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o755 {
+		t.Errorf("%s has mode %v, want 0755 unchanged", dir, fi.Mode())
+	}
+}
+
 func loosen(t *testing.T, dir string) {
 	t.Helper()
 	if err := os.Chmod(dir, 0o755); err != nil {
