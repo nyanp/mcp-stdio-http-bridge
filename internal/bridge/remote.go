@@ -205,6 +205,8 @@ func (r *Remote) Write(_ context.Context, msg jsonrpc.Message) error {
 
 // Close delivers pending notifications and responses, ends the remote
 // session with DELETE, stops all streams, and waits for every goroutine.
+// It returns the fatal error that ended the connection, if there was one,
+// including one that happened while Close delivered pending messages.
 func (r *Remote) Close() error {
 	r.closeOnce.Do(func() {
 		r.mu.Lock()
@@ -229,6 +231,9 @@ func (r *Remote) Close() error {
 		r.goroutines.Wait()
 		r.client.CloseIdleConnections()
 	})
+	if isClosed(r.failed) {
+		return r.failErr
+	}
 	return nil
 }
 

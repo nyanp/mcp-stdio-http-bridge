@@ -13,10 +13,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Relay copies messages in both directions until either side ends. It
-// returns nil when the local side reaches EOF, which is how the MCP host
-// signals shutdown, and the first error otherwise. It closes both
-// connections and returns after both copy loops stop.
+// Relay copies messages in both directions until either side ends. When
+// the local side reaches EOF, which is how the MCP host signals shutdown,
+// it returns the error from closing the remote side, which is nil unless
+// the remote connection failed. Otherwise it returns the first error. It
+// closes both connections and returns after both copy loops stop.
 func Relay(ctx context.Context, local, remote mcp.Connection, log *slog.Logger) error {
 	errc := make(chan error, 2)
 	go func() {
@@ -28,7 +29,9 @@ func Relay(ctx context.Context, local, remote mcp.Connection, log *slog.Logger) 
 	}()
 	go func() { errc <- pump(ctx, remote, local, "remote->local", log) }()
 	err := <-errc
-	remote.Close()
+	if closeErr := remote.Close(); err == nil {
+		err = closeErr
+	}
 	local.Close()
 	<-errc
 	return err

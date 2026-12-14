@@ -19,9 +19,12 @@ type Proxy struct {
 	// answers.
 	Connects chan Connect
 
+	done chan struct{}
+
 	mu      sync.Mutex
 	status  int
 	raw     func(*http.Request) string
+	held    chan struct{}
 	closed  bool
 	conns   []net.Conn
 	tunnels sync.WaitGroup
@@ -35,10 +38,11 @@ type Connect struct {
 
 // StartProxy starts a proxy and stops it when the test ends.
 func StartProxy(t testing.TB) *Proxy {
-	p := &Proxy{Connects: make(chan Connect, 64)}
+	p := &Proxy{Connects: make(chan Connect, 64), done: make(chan struct{})}
 	srv := httptest.NewServer(http.HandlerFunc(p.serveHTTP))
 	p.URL = srv.URL
 	t.Cleanup(func() {
+		close(p.done)
 		srv.Close()
 		p.mu.Lock()
 		p.closed = true
@@ -59,6 +63,16 @@ func (p *Proxy) SetStatus(status int) {
 	p.status = status
 }
 
+// Hold makes the proxy wait to answer each CONNECT until release is called
+// or the test ends.
+func (p *Proxy) Hold() (release func()) {
+	held := make(chan struct{})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.held = held
+	return sync.OnceFunc(func() { close(held) })
+}
+
 // SetRawReply makes the proxy answer every CONNECT by writing reply(r) to
 // the connection and closing it. An empty reply closes the connection
 // without an answer.
@@ -75,8 +89,14 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Connects <- Connect{Target: r.Host, Authorization: r.Header.Get("Proxy-Authorization")}
 	p.mu.Lock()
-	status, raw := p.status, p.raw
+	status, raw, held := p.status, p.raw, p.held
 	p.mu.Unlock()
+	if held != nil {
+		select {
+		case <-held:
+		case <-p.done:
+		}
+	}
 	host, port, _ := net.SplitHostPort(r.Host)
 	switch {
 	case raw != nil:
