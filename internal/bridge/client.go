@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -56,11 +57,12 @@ func NewHTTPClient(opts ClientOptions) *http.Client {
 	}
 }
 
-// hostTransports gives each host its own transport. A host named by an IP
-// address gets Go's standard verification, because a common name never
-// matches an IP address. Any other host gets verifyServer, which must know
-// the name of the peer: tls.ConnectionState.ServerName gives it, except for
-// an HTTPS proxy named by an IP address, which only the transport knows.
+// hostTransports gives each host and port its own transport, as
+// proxy.PerHost gives each its own route. A host named by an IP address gets
+// Go's standard verification, because a common name never matches an IP
+// address. Any other host gets verifyServer, which must know the name of the
+// peer: tls.ConnectionState.ServerName gives it, except for an HTTPS proxy
+// named by an IP address, which only the transport knows.
 type hostTransports struct {
 	opts ClientOptions
 
@@ -69,7 +71,7 @@ type hostTransports struct {
 }
 
 func (h *hostTransports) RoundTrip(req *http.Request) (*http.Response, error) {
-	return h.forHost(req.URL.Hostname()).RoundTrip(req)
+	return h.forHost(req.URL.Host, req.URL.Hostname()).RoundTrip(req)
 }
 
 func (h *hostTransports) CloseIdleConnections() {
@@ -80,13 +82,13 @@ func (h *hostTransports) CloseIdleConnections() {
 	}
 }
 
-func (h *hostTransports) forHost(host string) *tracedTransport {
+func (h *hostTransports) forHost(hostPort, host string) *tracedTransport {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	t, ok := h.byHost[host]
+	t, ok := h.byHost[hostPort]
 	if !ok {
 		t = newTransport(host, h.opts)
-		h.byHost[host] = t
+		h.byHost[hostPort] = t
 	}
 	return t
 }
@@ -97,17 +99,20 @@ func newTransport(host string, opts ClientOptions) *tracedTransport {
 	switch {
 	case opts.InsecureSkipTLSVerify:
 		cfg.InsecureSkipVerify = true
-	case net.ParseIP(host) == nil:
+	case !isIPLiteral(host):
 		var proxyHost atomic.Pointer[string]
 		if proxy != nil {
 			next := proxy
 			proxy = func(req *http.Request) (*url.URL, error) {
 				u, err := next(req)
-				if u != nil {
-					h := u.Hostname()
-					proxyHost.Store(&h)
+				if err != nil || u == nil {
+					return u, err
 				}
-				return u, err
+				h := u.Hostname()
+				if !proxyHost.CompareAndSwap(nil, &h) && *proxyHost.Load() != h {
+					return nil, errors.New("the proxy for this host changed; restart the bridge")
+				}
+				return u, nil
 			}
 		}
 		// verifyServer does the verification that InsecureSkipVerify turns
@@ -186,7 +191,15 @@ func verifyServer(proxyHost *atomic.Pointer[string], roots *x509.CertPool, log *
 // certificate's common name: the certificate has no DNS name and host is
 // not an IP address.
 func mayMatchCommonName(leaf *x509.Certificate, host string) bool {
-	return leaf.Subject.CommonName != "" && len(leaf.DNSNames) == 0 && net.ParseIP(host) == nil
+	return leaf.Subject.CommonName != "" && len(leaf.DNSNames) == 0 && !isIPLiteral(host)
+}
+
+// isIPLiteral reports whether host is an IP address, including an IPv6
+// address with a zone, which net.ParseIP rejects but a TLS handshake also
+// leaves out of ServerName.
+func isIPLiteral(host string) bool {
+	_, err := netip.ParseAddr(host)
+	return err == nil
 }
 
 // matchesCommonName matches host against the common name with Go's DNS name

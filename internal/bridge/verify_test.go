@@ -195,3 +195,46 @@ func TestHTTPSProxyCertificateNamesTheProxy(t *testing.T) {
 		t.Errorf("body = %q, want ok", body)
 	}
 }
+
+func TestIsIPLiteral(t *testing.T) {
+	for host, want := range map[string]bool{
+		"127.0.0.1": true, "::1": true, "fe80::1%eth0": true,
+		"localhost": false, "example.com": false, "": false,
+	} {
+		if got := isIPLiteral(host); got != want {
+			t.Errorf("isIPLiteral(%q) = %v, want %v", host, got, want)
+		}
+	}
+}
+
+// TestProxyRouteChangeFails covers a route that changes after the first
+// handshake named its proxy: verifyServer would check a later proxy's
+// certificate against the first proxy's address.
+func TestProxyRouteChangeFails(t *testing.T) {
+	proxies := []*url.URL{{Scheme: "https", Host: "127.0.0.1:1"}, {Scheme: "https", Host: "127.0.0.2:1"}}
+	var calls atomic.Int32
+	client := NewHTTPClient(ClientOptions{
+		Proxy: func(*http.Request) (*url.URL, error) { return proxies[calls.Add(1)-1], nil },
+	})
+	for i, want := range []string{"connection refused", "the proxy for this host changed"} {
+		_, err := client.Get("https://localhost:1/")
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("request %d: err = %v, want %q", i+1, err, want)
+		}
+	}
+}
+
+// TestEachPortKeepsItsOwnProxy covers PAC routes that differ by port: each
+// host and port must keep the proxy identity of its own route.
+func TestEachPortKeepsItsOwnProxy(t *testing.T) {
+	client := NewHTTPClient(ClientOptions{
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			return &url.URL{Scheme: "https", Host: "127.0.0." + req.URL.Port() + ":1"}, nil
+		},
+	})
+	for _, target := range []string{"https://localhost:1/", "https://localhost:2/", "https://localhost:1/"} {
+		if _, err := client.Get(target); err == nil || strings.Contains(err.Error(), "changed") {
+			t.Errorf("GET %s: err = %v, want a connection error", target, err)
+		}
+	}
+}
