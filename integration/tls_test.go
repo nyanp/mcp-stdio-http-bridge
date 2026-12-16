@@ -77,8 +77,8 @@ func TestWithoutInsecureSkipTLSVerifyTheSameCertificateFails(t *testing.T) {
 		srv := mockmcp.NewWithTLS(t, rejected)
 		h := startBridgeWith(t, m, srv.URL, map[string]any{"insecure_skip_tls_verify": false})
 		h.initializeFails()
-		if got := h.errorClass(); got != "tls_unknown_authority" {
-			t.Errorf("class = %q, want tls_unknown_authority", got)
+		if got := h.errorClass(); got != "tls_hostname_mismatch" {
+			t.Errorf("class = %q, want tls_hostname_mismatch", got)
 		}
 	})
 }

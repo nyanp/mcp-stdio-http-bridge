@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -54,10 +56,11 @@ func NewHTTPClient(opts ClientOptions) *http.Client {
 	}
 }
 
-// hostTransports gives each host its own transport, because verifyServer
-// needs the host the bridge dialed and one shared tls.Config cannot name it:
-// net/http fills ServerName in per connection, and the handshake leaves it
-// out for an IP literal, so tls.ConnectionState.ServerName is then empty.
+// hostTransports gives each host its own transport. A host named by an IP
+// address gets Go's standard verification, because a common name never
+// matches an IP address. Any other host gets verifyServer, which must know
+// the name of the peer: tls.ConnectionState.ServerName gives it, except for
+// an HTTPS proxy named by an IP address, which only the transport knows.
 type hostTransports struct {
 	opts ClientOptions
 
@@ -89,20 +92,31 @@ func (h *hostTransports) forHost(host string) *tracedTransport {
 }
 
 func newTransport(host string, opts ClientOptions) *tracedTransport {
-	// verifyServer does the verification that InsecureSkipVerify turns off,
-	// so that a certificate without a subject alternative name can match its
-	// common name.
-	cfg := &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		RootCAs:            opts.RootCAs,
-		ServerName:         host,
-		InsecureSkipVerify: true,
-	}
-	if !opts.InsecureSkipTLSVerify {
-		cfg.VerifyConnection = verifyServer(host, opts.RootCAs, opts.Log)
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: opts.RootCAs}
+	proxy := opts.Proxy
+	switch {
+	case opts.InsecureSkipTLSVerify:
+		cfg.InsecureSkipVerify = true
+	case net.ParseIP(host) == nil:
+		var proxyHost atomic.Pointer[string]
+		if proxy != nil {
+			next := proxy
+			proxy = func(req *http.Request) (*url.URL, error) {
+				u, err := next(req)
+				if u != nil {
+					h := u.Hostname()
+					proxyHost.Store(&h)
+				}
+				return u, err
+			}
+		}
+		// verifyServer does the verification that InsecureSkipVerify turns
+		// off.
+		cfg.InsecureSkipVerify = true
+		cfg.VerifyConnection = verifyServer(&proxyHost, opts.RootCAs, opts.Log)
 	}
 	return &tracedTransport{Transport: &http.Transport{
-		Proxy:                  opts.Proxy,
+		Proxy:                  proxy,
 		OnProxyConnectResponse: checkProxyConnect,
 		DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSClientConfig:        cfg,
@@ -114,14 +128,25 @@ func newTransport(host string, opts ClientOptions) *tracedTransport {
 	}}
 }
 
-// verifyServer checks the certificate chain and then the host name, and
-// returns the x509 error of whichever check failed so that classify can name
-// it. A certificate with no subject alternative name matches its common name
-// instead, which is what mcp-remote accepts through Node's
-// tls.checkServerIdentity. It warns once per host when that happens.
-func verifyServer(host string, roots *x509.CertPool, log *slog.Logger) func(tls.ConnectionState) error {
-	var warn sync.Once
+// verifyServer runs Go's standard verification and, only if the host name
+// alone fails, lets a certificate without a DNS subject alternative name
+// match its common name, as mcp-remote does through Node's
+// tls.checkServerIdentity. It returns the x509 error so that classify can
+// name it, and warns once per host that matches by common name.
+func verifyServer(proxyHost *atomic.Pointer[string], roots *x509.CertPool, log *slog.Logger) func(tls.ConnectionState) error {
+	var warned sync.Map
 	return func(cs tls.ConnectionState) error {
+		host := cs.ServerName
+		if host == "" {
+			// The handshake leaves out an IP address. The server's host is
+			// a name, so this is the handshake with an HTTPS proxy.
+			if p := proxyHost.Load(); p != nil {
+				host = *p
+			}
+		}
+		if host == "" {
+			return errors.New("no host name to verify the certificate against")
+		}
 		if len(cs.PeerCertificates) == 0 {
 			return errors.New("server sent no certificate")
 		}
@@ -130,36 +155,69 @@ func verifyServer(host string, roots *x509.CertPool, log *slog.Logger) func(tls.
 		for _, cert := range cs.PeerCertificates[1:] {
 			intermediates.AddCert(cert)
 		}
-		if _, err := leaf.Verify(x509.VerifyOptions{
+		opts := x509.VerifyOptions{
+			DNSName:       host,
 			Roots:         roots,
 			Intermediates: intermediates,
 			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		}); err != nil {
+		}
+		_, err := leaf.Verify(opts)
+		var hostErr x509.HostnameError
+		if err == nil || !errors.As(err, &hostErr) || !mayMatchCommonName(leaf, host) {
 			return err
 		}
-		err := leaf.VerifyHostname(host)
-		if err == nil || !matchesCommonName(leaf, host) {
+		opts.DNSName = ""
+		chains, chainErr := leaf.Verify(opts)
+		if chainErr != nil {
+			return chainErr
+		}
+		if nameConstrained(chains) || !matchesCommonName(leaf, host) {
 			return err
 		}
-		warn.Do(func() {
+		if _, loaded := warned.LoadOrStore(host, true); !loaded {
 			log.Warn("server certificate has no subject alternative name; matched its common name instead",
 				"host", host, "common_name", leaf.Subject.CommonName)
-		})
+		}
 		return nil
 	}
 }
 
-// matchesCommonName reports whether host matches the certificate's common
-// name under the wildcard rules for a DNS name. Only a certificate that
-// carries no DNS name can match this way, and never for an IP address,
-// because that is all Node's tls.checkServerIdentity allows.
+// mayMatchCommonName reports whether Node would compare host with the
+// certificate's common name: the certificate has no DNS name and host is
+// not an IP address.
+func mayMatchCommonName(leaf *x509.Certificate, host string) bool {
+	return leaf.Subject.CommonName != "" && len(leaf.DNSNames) == 0 && net.ParseIP(host) == nil
+}
+
+// matchesCommonName matches host against the common name with Go's DNS name
+// rules. Like Node, it accepts a wildcard only as the whole first label of a
+// name with at least three labels, so "*.test" matches nothing.
 func matchesCommonName(leaf *x509.Certificate, host string) bool {
-	if leaf.Subject.CommonName == "" || len(leaf.DNSNames) > 0 || net.ParseIP(host) != nil {
+	cn := leaf.Subject.CommonName
+	if labels := strings.Split(cn, "."); strings.Contains(cn, "*") &&
+		(labels[0] != "*" || len(labels) < 3 || strings.Contains(strings.Join(labels[1:], "."), "*")) {
 		return false
 	}
 	byCommonName := *leaf
-	byCommonName.DNSNames = []string{leaf.Subject.CommonName}
+	byCommonName.DNSNames = []string{cn}
 	return byCommonName.VerifyHostname(host) == nil
+}
+
+// nameConstrained reports whether a CA in any chain has name constraints.
+// Go checks them against subject alternative names only, so a common name
+// match could step around them.
+func nameConstrained(chains [][]*x509.Certificate) bool {
+	for _, chain := range chains {
+		for _, ca := range chain[1:] {
+			if ca.PermittedDNSDomainsCritical || len(ca.PermittedDNSDomains) > 0 || len(ca.ExcludedDNSDomains) > 0 ||
+				len(ca.PermittedIPRanges) > 0 || len(ca.ExcludedIPRanges) > 0 ||
+				len(ca.PermittedEmailAddresses) > 0 || len(ca.ExcludedEmailAddresses) > 0 ||
+				len(ca.PermittedURIDomains) > 0 || len(ca.ExcludedURIDomains) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func checkProxyConnect(_ context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
