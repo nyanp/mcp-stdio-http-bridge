@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -110,7 +111,7 @@ func TestVerifyServer(t *testing.T) {
 			if tt.proxyHost != "" {
 				proxyHost.Store(&tt.proxyHost)
 			}
-			verify := verifyServer(&proxyHost, tt.ca.pool(), slog.New(slog.NewTextHandler(&logs, nil)))
+			verify := verifyServer(&proxyHost, tt.ca.pool(), slog.New(slog.NewTextHandler(&logs, nil)), new(sync.Map))
 			cs := tls.ConnectionState{ServerName: tt.serverName, PeerCertificates: []*x509.Certificate{tt.cert.Leaf}}
 			for range 2 {
 				err := verify(cs)
@@ -138,7 +139,7 @@ func TestVerifyServer(t *testing.T) {
 
 func TestVerifyServerWithoutHost(t *testing.T) {
 	ca := newTestCA(t)
-	verify := verifyServer(new(atomic.Pointer[string]), ca.pool(), slog.New(slog.DiscardHandler))
+	verify := verifyServer(new(atomic.Pointer[string]), ca.pool(), slog.New(slog.DiscardHandler), new(sync.Map))
 	cert := ca.issue(t, "x", nil, net.ParseIP("127.0.0.1"))
 	if err := verify(tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert.Leaf}}); err == nil {
 		t.Fatal("verify with no server name and no proxy host = nil, want an error")
@@ -155,29 +156,7 @@ func TestHTTPSProxyCertificateNamesTheProxy(t *testing.T) {
 	target.StartTLS()
 	t.Cleanup(target.Close)
 
-	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect {
-			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
-			return
-		}
-		up, err := net.Dial("tcp", target.Listener.Addr().String())
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		conn, buf, err := http.NewResponseController(w).Hijack()
-		if err != nil {
-			up.Close()
-			return
-		}
-		go func() { io.Copy(up, buf); up.Close() }()
-		io.Copy(conn, up)
-		conn.Close()
-	}))
-	proxy.TLS = &tls.Config{Certificates: []tls.Certificate{ca.issue(t, "x", nil, net.ParseIP("127.0.0.1"))}}
-	proxy.StartTLS()
-	t.Cleanup(proxy.Close)
+	proxy := connectProxy(t, ca.issue(t, "x", nil, net.ParseIP("127.0.0.1")), target.Listener.Addr().String())
 
 	proxyURL := must(url.Parse(proxy.URL))
 	client := NewHTTPClient(ClientOptions{
@@ -237,4 +216,74 @@ func TestEachPortKeepsItsOwnProxy(t *testing.T) {
 			t.Errorf("GET %s: err = %v, want a connection error", target, err)
 		}
 	}
+}
+
+// TestNonASCIIHostGetsStandardVerification covers a host that Go maps to an
+// IP address only after the bridge has chosen how to verify it. Through an
+// HTTPS proxy, the server's certificate must still name the server.
+func TestNonASCIIHostGetsStandardVerification(t *testing.T) {
+	ca := newTestCA(t)
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	target.TLS = &tls.Config{Certificates: []tls.Certificate{ca.issue(t, "x", nil, net.ParseIP("127.0.0.1"))}}
+	target.StartTLS()
+	t.Cleanup(target.Close)
+	proxy := connectProxy(t, ca.issue(t, "x", nil, net.ParseIP("127.0.0.1")), target.Listener.Addr().String())
+
+	proxyURL := must(url.Parse(proxy.URL))
+	client := NewHTTPClient(ClientOptions{
+		RootCAs: ca.pool(),
+		Proxy:   func(*http.Request) (*url.URL, error) { return proxyURL, nil },
+	})
+	_, port, _ := net.SplitHostPort(target.Listener.Addr().String())
+	// Full-width digits that Go maps to 127.0.0.2. The certificate names
+	// only 127.0.0.1, the proxy's address.
+	_, err := client.Get("https://\uff11\uff12\uff17.\uff10.\uff10.\uff12:" + port + "/")
+	if !errors.As(err, new(x509.HostnameError)) {
+		t.Fatalf("err = %v, want a HostnameError", err)
+	}
+}
+
+func TestCommonNameWarningIsOncePerHostAcrossPorts(t *testing.T) {
+	ca := newTestCA(t)
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	h := &hostTransports{opts: ClientOptions{RootCAs: ca.pool(), Log: log}, byHost: map[string]*tracedTransport{}}
+	cs := tls.ConnectionState{ServerName: "localhost", PeerCertificates: []*x509.Certificate{ca.issue(t, "localhost", nil).Leaf}}
+	for _, hostPort := range []string{"localhost:1", "localhost:2"} {
+		if err := h.forHost(hostPort, "localhost").Transport.TLSClientConfig.VerifyConnection(cs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "matched its common name"); n != 1 {
+		t.Errorf("warnings = %d, want 1:\n%s", n, logs.String())
+	}
+}
+
+// connectProxy starts an HTTPS proxy with cert that connects every CONNECT
+// to targetAddr.
+func connectProxy(t *testing.T, cert tls.Certificate, targetAddr string) *httptest.Server {
+	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
+			return
+		}
+		up, err := net.Dial("tcp", targetAddr)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			up.Close()
+			return
+		}
+		go func() { io.Copy(up, buf); up.Close() }()
+		io.Copy(conn, up)
+		conn.Close()
+	}))
+	proxy.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	proxy.StartTLS()
+	t.Cleanup(proxy.Close)
+	return proxy
 }

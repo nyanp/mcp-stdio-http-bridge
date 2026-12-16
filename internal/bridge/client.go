@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // ClientOptions configure NewHTTPClient.
@@ -60,11 +61,14 @@ func NewHTTPClient(opts ClientOptions) *http.Client {
 // hostTransports gives each host and port its own transport, as
 // proxy.PerHost gives each its own route. A host named by an IP address gets
 // Go's standard verification, because a common name never matches an IP
-// address. Any other host gets verifyServer, which must know the name of the
+// address, and so does a host that is not ASCII, because Go maps it to the
+// name it dials, which may be an IP address. Any other host gets
+// verifyServer, which must know the name of the
 // peer: tls.ConnectionState.ServerName gives it, except for an HTTPS proxy
 // named by an IP address, which only the transport knows.
 type hostTransports struct {
-	opts ClientOptions
+	opts   ClientOptions
+	warned sync.Map
 
 	mu     sync.Mutex
 	byHost map[string]*tracedTransport
@@ -87,19 +91,19 @@ func (h *hostTransports) forHost(hostPort, host string) *tracedTransport {
 	defer h.mu.Unlock()
 	t, ok := h.byHost[hostPort]
 	if !ok {
-		t = newTransport(host, h.opts)
+		t = newTransport(host, h.opts, &h.warned)
 		h.byHost[hostPort] = t
 	}
 	return t
 }
 
-func newTransport(host string, opts ClientOptions) *tracedTransport {
+func newTransport(host string, opts ClientOptions, warned *sync.Map) *tracedTransport {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: opts.RootCAs}
 	proxy := opts.Proxy
 	switch {
 	case opts.InsecureSkipTLSVerify:
 		cfg.InsecureSkipVerify = true
-	case !isIPLiteral(host):
+	case !isIPLiteral(host) && isASCII(host):
 		var proxyHost atomic.Pointer[string]
 		if proxy != nil {
 			next := proxy
@@ -110,7 +114,7 @@ func newTransport(host string, opts ClientOptions) *tracedTransport {
 				}
 				h := u.Hostname()
 				if !proxyHost.CompareAndSwap(nil, &h) && *proxyHost.Load() != h {
-					return nil, errors.New("the proxy for this host changed; restart the bridge")
+					return nil, fmt.Errorf("%w: the proxy for this host changed; restart the bridge", errProxyConnect)
 				}
 				return u, nil
 			}
@@ -118,7 +122,7 @@ func newTransport(host string, opts ClientOptions) *tracedTransport {
 		// verifyServer does the verification that InsecureSkipVerify turns
 		// off.
 		cfg.InsecureSkipVerify = true
-		cfg.VerifyConnection = verifyServer(&proxyHost, opts.RootCAs, opts.Log)
+		cfg.VerifyConnection = verifyServer(&proxyHost, opts.RootCAs, opts.Log, warned)
 	}
 	return &tracedTransport{Transport: &http.Transport{
 		Proxy:                  proxy,
@@ -137,9 +141,8 @@ func newTransport(host string, opts ClientOptions) *tracedTransport {
 // alone fails, lets a certificate without a DNS subject alternative name
 // match its common name, as mcp-remote does through Node's
 // tls.checkServerIdentity. It returns the x509 error so that classify can
-// name it, and warns once per host that matches by common name.
-func verifyServer(proxyHost *atomic.Pointer[string], roots *x509.CertPool, log *slog.Logger) func(tls.ConnectionState) error {
-	var warned sync.Map
+// name it, and warns once per host in warned that matches by common name.
+func verifyServer(proxyHost *atomic.Pointer[string], roots *x509.CertPool, log *slog.Logger, warned *sync.Map) func(tls.ConnectionState) error {
 	return func(cs tls.ConnectionState) error {
 		host := cs.ServerName
 		if host == "" {
@@ -180,7 +183,7 @@ func verifyServer(proxyHost *atomic.Pointer[string], roots *x509.CertPool, log *
 			return err
 		}
 		if _, loaded := warned.LoadOrStore(host, true); !loaded {
-			log.Warn("server certificate has no subject alternative name; matched its common name instead",
+			log.Warn("server certificate has no DNS subject alternative name; matched its common name instead",
 				"host", host, "common_name", leaf.Subject.CommonName)
 		}
 		return nil
@@ -200,6 +203,15 @@ func mayMatchCommonName(leaf *x509.Certificate, host string) bool {
 func isIPLiteral(host string) bool {
 	_, err := netip.ParseAddr(host)
 	return err == nil
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // matchesCommonName matches host against the common name with Go's DNS name
