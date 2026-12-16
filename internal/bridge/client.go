@@ -168,7 +168,14 @@ func (d *dialer) dialContext(ctx context.Context, network, addr string) (net.Con
 	if err != nil || u == nil || u.Scheme != "https" {
 		return conn, err
 	}
-	tc := tls.Client(conn, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: d.roots, ServerName: u.Hostname()})
+	// net/http maps the proxy's host to ASCII in addr, as it does for the
+	// handshake it would make itself.
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	tc := tls.Client(conn, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: d.roots, ServerName: host})
 	ctx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
 	if err := tc.HandshakeContext(ctx); err != nil {

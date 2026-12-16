@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -307,4 +308,37 @@ func TestHTTPSProxyKeepsItsCredentials(t *testing.T) {
 	if got, want := u.String(), "http://user:pa%20ss@proxy.test:443"; got != want {
 		t.Errorf("proxy = %s, want %s", got, want)
 	}
+}
+
+// TestHTTPSProxyHandshakeUsesTheDialedName covers a proxy named in Unicode:
+// its certificate names the ASCII form that net/http dials.
+func TestHTTPSProxyHandshakeUsesTheDialedName(t *testing.T) {
+	ca := newTestCA(t)
+	ln := must(net.Listen("tcp", "127.0.0.1:0"))
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		tc := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{ca.issue(t, "x", []string{"xn--bcher-kva.test"})}})
+		tc.Handshake()
+		tc.Close()
+	}()
+	d := &dialer{
+		next:    func(*http.Request) (*url.URL, error) { return url.Parse("https://b\u00fccher.test") },
+		roots:   ca.pool(),
+		timeout: 5 * time.Second,
+		dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
+		},
+	}
+	if _, err := d.proxy(httptest.NewRequest(http.MethodGet, "https://localhost/", nil)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := d.dialContext(context.Background(), "tcp", "xn--bcher-kva.test:443")
+	if err != nil {
+		t.Fatalf("handshake with the proxy: %v", err)
+	}
+	conn.Close()
 }
