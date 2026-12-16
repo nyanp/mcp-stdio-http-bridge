@@ -87,6 +87,13 @@ type grant struct {
 // the protected resource at resource. The test fails at cleanup if the
 // bridge broke the protocol.
 func New(t testing.TB, resource string) *Server {
+	return NewWithTLS(t, resource, mockmcp.TLSOptions{})
+}
+
+// NewWithTLS is New with a chosen server certificate. A test that moves the
+// server to a host the certificate names assigns Origin and Issuer and then
+// calls ResetMetadata.
+func NewWithTLS(t testing.TB, resource string, tlsOpts mockmcp.TLSOptions) *Server {
 	s := &Server{
 		Resource:     resource,
 		Unauthorized: make(chan string, 64),
@@ -101,7 +108,7 @@ func New(t testing.TB, resource string) *Server {
 	mux.HandleFunc("POST /oauth/register", s.serveRegister)
 	mux.HandleFunc("GET /oauth/authorize", s.serveAuthorize)
 	mux.HandleFunc("POST /oauth/token", s.serveToken)
-	s.TLSServer = mockmcp.StartTLS(t, mux, mockmcp.TLSOptions{})
+	s.TLSServer = mockmcp.StartTLS(t, mux, tlsOpts)
 	s.Issuer = s.Origin + "/oauth"
 	s.ResetMetadata()
 	t.Cleanup(func() {

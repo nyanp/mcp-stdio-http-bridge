@@ -10,6 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -227,16 +230,24 @@ type host struct {
 
 func startBridge(t *testing.T, m mode, serverURL string, transport ...string) *host {
 	t.Helper()
-	dir := t.TempDir()
-	return startWithArgs(t, m, dir, "--config", writeConfig(t, m, dir, serverURL, transport...))
+	fields := map[string]any{}
+	if len(transport) > 0 && transport[0] != "" {
+		fields["transport"] = transport[0]
+	}
+	return startBridgeWith(t, m, serverURL, fields)
 }
 
-func writeConfig(t *testing.T, m mode, dir, serverURL string, transport ...string) string {
+// startBridgeWith starts the bridge with fields added to the config file.
+func startBridgeWith(t *testing.T, m mode, serverURL string, fields map[string]any) *host {
 	t.Helper()
-	cfg := map[string]string{"server_url": serverURL}
-	if len(transport) > 0 && transport[0] != "" {
-		cfg["transport"] = transport[0]
-	}
+	dir := t.TempDir()
+	return startWithArgs(t, m, dir, "--config", writeConfig(t, m, dir, serverURL, fields))
+}
+
+func writeConfig(t *testing.T, m mode, dir, serverURL string, fields map[string]any) string {
+	t.Helper()
+	cfg := map[string]any{"server_url": serverURL}
+	maps.Copy(cfg, fields)
 	if m.caFile {
 		if err := os.WriteFile(filepath.Join(dir, "ca.pem"), mockmcp.CAPEM(), 0o600); err != nil {
 			t.Fatal(err)
@@ -540,4 +551,15 @@ func wireError(res *jsonrpc.Response) *jsonrpc.Error {
 		return e
 	}
 	return nil
+}
+
+// atHost returns raw with host in place of its host, keeping the port.
+func atHost(t *testing.T, raw, host string) string {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Host = net.JoinHostPort(host, u.Port())
+	return u.String()
 }

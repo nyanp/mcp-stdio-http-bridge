@@ -65,10 +65,23 @@ const (
 	Expired
 )
 
+// CertSpec is a certificate to serve, for the cases Leaf does not cover. A
+// spec with no DNSNames and no IPAddresses has no subject alternative name at
+// all, so a client can only match it by its common name.
+type CertSpec struct {
+	CommonName  string
+	DNSNames    []string
+	IPAddresses []string
+	// UntrustedCA signs with a throwaway CA instead of the test CA.
+	UntrustedCA bool
+}
+
 // TLSOptions configure StartTLS. The zero value serves a trusted certificate
 // over TLS 1.2 or later.
 type TLSOptions struct {
 	Leaf Leaf
+	// Cert serves this certificate instead of the one Leaf selects.
+	Cert *CertSpec
 	// MaxVersion caps the TLS version, and lowers the minimum to the cap, so
 	// tls.VersionTLS10 makes a TLS 1.0-only server.
 	MaxVersion uint16
@@ -79,7 +92,7 @@ type TLSOptions struct {
 func StartTLS(t testing.TB, h http.Handler, opts TLSOptions) *TLSServer {
 	srv := httptest.NewUnstartedServer(h)
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
-	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{opts.Leaf.issue()}}
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{opts.certificate()}}
 	if opts.MaxVersion != 0 {
 		srv.TLS.MaxVersion = opts.MaxVersion
 		srv.TLS.MinVersion = min(srv.TLS.MinVersion, opts.MaxVersion)
@@ -92,18 +105,38 @@ func StartTLS(t testing.TB, h http.Handler, opts TLSOptions) *TLSServer {
 	return &TLSServer{URL: srv.URL + "/mcp", Origin: srv.URL}
 }
 
-func (l Leaf) issue() tls.Certificate {
+func (o TLSOptions) certificate() tls.Certificate {
 	valid := time.Now().Add(time.Hour)
 	names := []string{"127.0.0.1", "::1", "localhost", TestHost}
-	switch l {
-	case UntrustedCA:
-		return newAuthority().issue(valid, names...)
-	case WrongHost:
-		return testCA().issue(valid, "wrong.test")
-	case Expired:
-		return testCA().issue(time.Now().Add(-time.Hour), names...)
+	switch {
+	case o.Cert != nil:
+		ca := testCA()
+		if o.Cert.UntrustedCA {
+			ca = newAuthority()
+		}
+		return ca.issue(valid, *o.Cert)
+	case o.Leaf == UntrustedCA:
+		return newAuthority().issue(valid, forNames(names...))
+	case o.Leaf == WrongHost:
+		return testCA().issue(valid, forNames("wrong.test"))
+	case o.Leaf == Expired:
+		return testCA().issue(time.Now().Add(-time.Hour), forNames(names...))
 	}
-	return testCA().issue(valid, names...)
+	return testCA().issue(valid, forNames(names...))
+}
+
+// forNames is the spec Leaf selects: the first name is the common name, and
+// every name is a subject alternative name too.
+func forNames(names ...string) CertSpec {
+	spec := CertSpec{CommonName: names[0]}
+	for _, name := range names {
+		if net.ParseIP(name) != nil {
+			spec.IPAddresses = append(spec.IPAddresses, name)
+		} else {
+			spec.DNSNames = append(spec.DNSNames, name)
+		}
+	}
+	return spec
 }
 
 // Server is a running scripted mock. Create it with New.
@@ -138,7 +171,12 @@ type Handler func(*Exchange)
 // initialize handler returns InitializeResult(version) for the client's
 // version and assigns SessionID. Unknown methods get JSON-RPC error -32601.
 func New(t testing.TB) *Server {
-	return start(t, false)
+	return start(t, false, TLSOptions{})
+}
+
+// NewWithTLS is New with a chosen server certificate.
+func NewWithTLS(t testing.TB, opts TLSOptions) *Server {
+	return start(t, false, opts)
 }
 
 // NewLegacy starts a server that speaks only the HTTP+SSE transport of
@@ -147,12 +185,12 @@ func New(t testing.TB) *Server {
 // A POST to the URL itself gets 405. The default initialize handler answers
 // protocol version 2024-11-05 whatever the client asks for.
 func NewLegacy(t testing.TB) *Server {
-	s := start(t, true)
+	s := start(t, true, TLSOptions{})
 	s.Handle("initialize", func(e *Exchange) { e.Reply(InitializeResult("2024-11-05")) })
 	return s
 }
 
-func start(t testing.TB, legacy bool) *Server {
+func start(t testing.TB, legacy bool, tlsOpts TLSOptions) *Server {
 	s := &Server{
 		legacy:     legacy,
 		endpoint:   LegacyEndpoint,
@@ -179,7 +217,7 @@ func start(t testing.TB, legacy bool) *Server {
 		front := s.front
 		s.mu.Unlock()
 		front.ServeHTTP(w, r)
-	}), TLSOptions{})
+	}), tlsOpts)
 	t.Cleanup(func() { close(s.done) })
 	return s
 }
@@ -599,22 +637,19 @@ func newAuthority() *authority {
 	}
 }
 
-func (a *authority) issue(notAfter time.Time, names ...string) tls.Certificate {
+func (a *authority) issue(notAfter time.Time, spec CertSpec) tls.Certificate {
 	key := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
 	tmpl := &x509.Certificate{
 		SerialNumber: randomSerial(),
-		Subject:      pkix.Name{CommonName: names[0]},
+		Subject:      pkix.Name{CommonName: spec.CommonName},
 		NotBefore:    notAfter.Add(-2 * time.Hour),
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     spec.DNSNames,
 	}
-	for _, name := range names {
-		if ip := net.ParseIP(name); ip != nil {
-			tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
-		} else {
-			tmpl.DNSNames = append(tmpl.DNSNames, name)
-		}
+	for _, name := range spec.IPAddresses {
+		tmpl.IPAddresses = append(tmpl.IPAddresses, net.ParseIP(name))
 	}
 	der := must(x509.CreateCertificate(rand.Reader, tmpl, a.cert, &key.PublicKey, a.key))
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}

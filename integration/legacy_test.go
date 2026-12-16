@@ -53,7 +53,7 @@ func TestSDKClientAcceptsLegacyVersion(t *testing.T) {
 			e.Reply(map[string]any{"tools": []any{map[string]any{"name": "echo", "inputSchema": map[string]any{"type": "object"}}}})
 		})
 		dir := t.TempDir()
-		cfg := writeConfig(t, m, dir, srv.URL, "sse")
+		cfg := writeConfig(t, m, dir, srv.URL, map[string]any{"transport": "sse"})
 		p := m.start(t, dir, []string{"--log-file", filepath.Join(dir, "bridge.log"), "--config", cfg})
 		client := mcp.NewClient(&mcp.Implementation{Name: "host", Version: "1"}, nil)
 		cs, err := client.Connect(context.Background(), &mcp.IOTransport{Reader: io.NopCloser(p.stdout), Writer: p.stdin}, nil)

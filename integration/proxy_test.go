@@ -244,12 +244,7 @@ func TestProxyStatusTextIsNotLogged(t *testing.T) {
 
 func onTestHost(t *testing.T, raw string) string {
 	t.Helper()
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.Host = net.JoinHostPort(mockmcp.TestHost, u.Port())
-	return u.String()
+	return atHost(t, raw, mockmcp.TestHost)
 }
 
 func hostPort(t *testing.T, raw string) string {
