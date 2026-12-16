@@ -49,6 +49,10 @@ Without `--config`, the bridge reads `mcp-bridge-config.json` from the executabl
 
 `ca_file` is optional. It names a PEM file of CA certificates that the bridge trusts in addition to the Windows certificate store. A relative path is relative to the config file. The file must contain only `CERTIFICATE` blocks.
 
+A server certificate with no subject alternative name is matched by its subject common name, as mcp-remote does. The certificate must still come from a CA the bridge trusts, the host must not be an IP address, and a certificate that carries any DNS name is matched by those names alone. The log names each host matched this way.
+
+`insecure_skip_tls_verify` is optional and defaults to `false`. When it is `true`, the bridge accepts any server certificate for the MCP server and for sign-in. Nothing then protects the connection against interception, so use it only against a server whose certificate you cannot fix or trust, and prefer `ca_file`. The log warns at every start.
+
 The bridge uses `HTTPS_PROXY` and `NO_PROXY` if `HTTPS_PROXY` is set, and otherwise the Windows proxy settings, including PAC files. It chooses the route once for each host and logs it, so sign-in requests to an authorization server on another host get that host's route. It does not support NTLM or Kerberos proxy authentication. Sign-in requests trust the same certificates.
 
 `client_metadata_url` is optional. It is the `https` URL of an OAuth client ID metadata document. If the authorization server supports these documents, the URL is the bridge's client ID. Otherwise the bridge registers a client with dynamic client registration. The document must allow the redirect URI `http://127.0.0.1:{port}/oauth/callback`, and the log shows the port in use.
