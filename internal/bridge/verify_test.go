@@ -102,6 +102,7 @@ func TestVerifyServer(t *testing.T) {
 		{"untrusted, no SAN, CN matches", other, ca.issue(t, "localhost", nil), "localhost", x509.UnknownAuthorityError{}, false},
 		{"untrusted, no SAN, CN differs", other, ca.issue(t, "other.test", nil), "localhost", x509.UnknownAuthorityError{}, false},
 		{"IP never matches CN", ca, ca.issue(t, "127.0.0.1", nil), "127.0.0.1", x509.HostnameError{}, false},
+		{"IP with a trailing dot never matches CN", ca, ca.issue(t, "*.0.0.1", nil), "127.0.0.1.", x509.HostnameError{}, false},
 		{"empty name", ca, ca.issue(t, "x", nil, loopback), ".", x509.HostnameError{}, false},
 	}
 	for _, tt := range tests {
@@ -164,7 +165,7 @@ func TestHTTPSProxyCertificateNamesTheProxy(t *testing.T) {
 
 func TestIsIPLiteral(t *testing.T) {
 	for host, want := range map[string]bool{
-		"127.0.0.1": true, "::1": true, "fe80::1%eth0": true,
+		"127.0.0.1": true, "::1": true, "fe80::1%eth0": true, "127.0.0.1.": true,
 		"localhost": false, "example.com": false, "": false,
 	} {
 		if got := isIPLiteral(host); got != want {
@@ -292,5 +293,18 @@ func TestInsecureSkipTLSVerifyStillVerifiesTheProxy(t *testing.T) {
 	_, err := client.Get("https://localhost:1/")
 	if !errors.As(err, new(x509.UnknownAuthorityError)) {
 		t.Fatalf("err = %v, want an UnknownAuthorityError from the proxy", err)
+	}
+}
+
+func TestHTTPSProxyKeepsItsCredentials(t *testing.T) {
+	d := &dialer{next: func(*http.Request) (*url.URL, error) {
+		return url.Parse("https://user:pa%20ss@proxy.test")
+	}}
+	u, err := d.proxy(httptest.NewRequest(http.MethodGet, "https://localhost/", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := u.String(), "http://user:pa%20ss@proxy.test:443"; got != want {
+		t.Errorf("proxy = %s, want %s", got, want)
 	}
 }

@@ -159,7 +159,7 @@ func (d *dialer) proxy(req *http.Request) (*url.URL, error) {
 	if port == "" {
 		port = "443"
 	}
-	return &url.URL{Scheme: "http", Host: net.JoinHostPort(u.Hostname(), port)}, nil
+	return &url.URL{Scheme: "http", User: u.User, Host: net.JoinHostPort(u.Hostname(), port)}, nil
 }
 
 func (d *dialer) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -228,10 +228,10 @@ func mayMatchCommonName(leaf *x509.Certificate, host string) bool {
 }
 
 // isIPLiteral reports whether host is an IP address, including an IPv6
-// address with a zone, which net.ParseIP rejects but a TLS handshake also
-// leaves out of ServerName.
+// address with a zone and an address with a trailing dot, which
+// net.ParseIP rejects but the resolver still treats as an address.
 func isIPLiteral(host string) bool {
-	_, err := netip.ParseAddr(host)
+	_, err := netip.ParseAddr(strings.TrimSuffix(host, "."))
 	return err == nil
 }
 
