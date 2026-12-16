@@ -81,38 +81,34 @@ func TestVerifyServer(t *testing.T) {
 	other := newTestCA(t)
 	loopback := net.ParseIP("127.0.0.1")
 	tests := []struct {
-		name       string
-		ca         testCA
-		cert       tls.Certificate
-		serverName string
-		proxyHost  string
-		want       error // nil, x509.HostnameError, or x509.UnknownAuthorityError
-		warns      bool
+		name  string
+		ca    testCA
+		cert  tls.Certificate
+		host  string
+		want  error // nil, x509.HostnameError, or x509.UnknownAuthorityError
+		warns bool
 	}{
-		{"SAN matches", ca, ca.issue(t, "x", []string{"localhost"}), "localhost", "", nil, false},
-		{"no SAN, CN matches", ca, ca.issue(t, "localhost", nil), "localhost", "", nil, true},
-		{"no DNS SAN, CN matches", ca, ca.issue(t, "localhost", nil, loopback), "localhost", "", nil, true},
-		{"no SAN, CN differs", ca, ca.issue(t, "other.test", nil), "localhost", "", x509.HostnameError{}, false},
-		{"SAN differs, CN matches", ca, ca.issue(t, "localhost", []string{"other.test"}), "localhost", "", x509.HostnameError{}, false},
-		{"CN wildcard over two labels", ca, ca.issue(t, "*.test", nil), "foo.test", "", x509.HostnameError{}, false},
-		{"CN partial wildcard", ca, ca.issue(t, "f*.a.test", nil), "foo.a.test", "", x509.HostnameError{}, false},
-		{"CN wildcard", ca, ca.issue(t, "*.a.test", nil), "foo.a.test", "", nil, true},
-		{"CN outside name constraints", constrained, constrained.issue(t, "outside.test", nil), "outside.test", "", x509.HostnameError{}, false},
-		{"CN inside name constraints", constrained, constrained.issue(t, "a.allowed.test", nil), "a.allowed.test", "", x509.HostnameError{}, false},
-		{"untrusted, no SAN, CN matches", other, ca.issue(t, "localhost", nil), "localhost", "", x509.UnknownAuthorityError{}, false},
-		{"untrusted, no SAN, CN differs", other, ca.issue(t, "other.test", nil), "localhost", "", x509.UnknownAuthorityError{}, false},
-		{"proxy IP matches IP SAN", ca, ca.issue(t, "x", nil, loopback), "", "127.0.0.1", nil, false},
-		{"proxy IP never matches CN", ca, ca.issue(t, "127.0.0.1", nil), "", "127.0.0.1", x509.HostnameError{}, false},
+		{"SAN matches", ca, ca.issue(t, "x", []string{"localhost"}), "localhost", nil, false},
+		{"SAN matches with a trailing dot", ca, ca.issue(t, "x", []string{"service.example."}), "service.example.", nil, false},
+		{"no SAN, CN matches", ca, ca.issue(t, "localhost", nil), "localhost", nil, true},
+		{"no DNS SAN, CN matches", ca, ca.issue(t, "localhost", nil, loopback), "localhost", nil, true},
+		{"no SAN, CN differs", ca, ca.issue(t, "other.test", nil), "localhost", x509.HostnameError{}, false},
+		{"SAN differs, CN matches", ca, ca.issue(t, "localhost", []string{"other.test"}), "localhost", x509.HostnameError{}, false},
+		{"CN wildcard over two labels", ca, ca.issue(t, "*.test", nil), "foo.test", x509.HostnameError{}, false},
+		{"CN partial wildcard", ca, ca.issue(t, "f*.a.test", nil), "foo.a.test", x509.HostnameError{}, false},
+		{"CN wildcard", ca, ca.issue(t, "*.a.test", nil), "foo.a.test", nil, true},
+		{"CN outside name constraints", constrained, constrained.issue(t, "outside.test", nil), "outside.test", x509.HostnameError{}, false},
+		{"CN inside name constraints", constrained, constrained.issue(t, "a.allowed.test", nil), "a.allowed.test", x509.HostnameError{}, false},
+		{"untrusted, no SAN, CN matches", other, ca.issue(t, "localhost", nil), "localhost", x509.UnknownAuthorityError{}, false},
+		{"untrusted, no SAN, CN differs", other, ca.issue(t, "other.test", nil), "localhost", x509.UnknownAuthorityError{}, false},
+		{"IP never matches CN", ca, ca.issue(t, "127.0.0.1", nil), "127.0.0.1", x509.HostnameError{}, false},
+		{"empty name", ca, ca.issue(t, "x", nil, loopback), ".", x509.HostnameError{}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var logs bytes.Buffer
-			var proxyHost atomic.Pointer[string]
-			if tt.proxyHost != "" {
-				proxyHost.Store(&tt.proxyHost)
-			}
-			verify := verifyServer(&proxyHost, tt.ca.pool(), slog.New(slog.NewTextHandler(&logs, nil)), new(sync.Map))
-			cs := tls.ConnectionState{ServerName: tt.serverName, PeerCertificates: []*x509.Certificate{tt.cert.Leaf}}
+			verify := verifyServer(tt.host, tt.ca.pool(), slog.New(slog.NewTextHandler(&logs, nil)), new(sync.Map))
+			cs := tls.ConnectionState{PeerCertificates: []*x509.Certificate{tt.cert.Leaf}}
 			for range 2 {
 				err := verify(cs)
 				switch tt.want.(type) {
@@ -134,15 +130,6 @@ func TestVerifyServer(t *testing.T) {
 				t.Errorf("common name warnings = %d, want %v once:\n%s", n, tt.warns, logs.String())
 			}
 		})
-	}
-}
-
-func TestVerifyServerWithoutHost(t *testing.T) {
-	ca := newTestCA(t)
-	verify := verifyServer(new(atomic.Pointer[string]), ca.pool(), slog.New(slog.DiscardHandler), new(sync.Map))
-	cert := ca.issue(t, "x", nil, net.ParseIP("127.0.0.1"))
-	if err := verify(tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert.Leaf}}); err == nil {
-		t.Fatal("verify with no server name and no proxy host = nil, want an error")
 	}
 }
 
@@ -248,7 +235,7 @@ func TestCommonNameWarningIsOncePerHostAcrossPorts(t *testing.T) {
 	var logs bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&logs, nil))
 	h := &hostTransports{opts: ClientOptions{RootCAs: ca.pool(), Log: log}, byHost: map[string]*tracedTransport{}}
-	cs := tls.ConnectionState{ServerName: "localhost", PeerCertificates: []*x509.Certificate{ca.issue(t, "localhost", nil).Leaf}}
+	cs := tls.ConnectionState{PeerCertificates: []*x509.Certificate{ca.issue(t, "localhost", nil).Leaf}}
 	for _, hostPort := range []string{"localhost:1", "localhost:2"} {
 		if err := h.forHost(hostPort, "localhost").Transport.TLSClientConfig.VerifyConnection(cs); err != nil {
 			t.Fatal(err)
@@ -286,4 +273,24 @@ func connectProxy(t *testing.T, cert tls.Certificate, targetAddr string) *httpte
 	proxy.StartTLS()
 	t.Cleanup(proxy.Close)
 	return proxy
+}
+
+// TestInsecureSkipTLSVerifyStillVerifiesTheProxy covers the setting's scope:
+// it accepts any server certificate, but an HTTPS proxy must still prove it
+// is the proxy.
+func TestInsecureSkipTLSVerifyStillVerifiesTheProxy(t *testing.T) {
+	ca := newTestCA(t)
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(target.Close)
+	proxy := connectProxy(t, newTestCA(t).issue(t, "x", nil, net.ParseIP("127.0.0.1")), target.Listener.Addr().String())
+	proxyURL := must(url.Parse(proxy.URL))
+	client := NewHTTPClient(ClientOptions{
+		RootCAs:               ca.pool(),
+		InsecureSkipTLSVerify: true,
+		Proxy:                 func(*http.Request) (*url.URL, error) { return proxyURL, nil },
+	})
+	_, err := client.Get("https://localhost:1/")
+	if !errors.As(err, new(x509.UnknownAuthorityError)) {
+		t.Fatalf("err = %v, want an UnknownAuthorityError from the proxy", err)
+	}
 }

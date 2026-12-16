@@ -59,13 +59,8 @@ func NewHTTPClient(opts ClientOptions) *http.Client {
 }
 
 // hostTransports gives each host and port its own transport, as
-// proxy.PerHost gives each its own route. A host named by an IP address gets
-// Go's standard verification, because a common name never matches an IP
-// address, and so does a host that is not ASCII, because Go maps it to the
-// name it dials, which may be an IP address. Any other host gets
-// verifyServer, which must know the name of the
-// peer: tls.ConnectionState.ServerName gives it, except for an HTTPS proxy
-// named by an IP address, which only the transport knows.
+// proxy.PerHost gives each its own route, so that verifyServer knows the
+// host it verifies.
 type hostTransports struct {
 	opts   ClientOptions
 	warned sync.Map
@@ -97,37 +92,33 @@ func (h *hostTransports) forHost(hostPort, host string) *tracedTransport {
 	return t
 }
 
+// newTransport returns the transport for host. The transport's TLS settings
+// serve only the server's handshake: dialer makes any HTTPS proxy's
+// handshake itself, with standard verification. A host named by an IP
+// address gets Go's standard verification, because a common name never
+// matches an IP address, and so does a host that is not ASCII, because Go
+// maps it to another name before it dials.
 func newTransport(host string, opts ClientOptions, warned *sync.Map) *tracedTransport {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: opts.RootCAs}
-	proxy := opts.Proxy
 	switch {
 	case opts.InsecureSkipTLSVerify:
 		cfg.InsecureSkipVerify = true
 	case !isIPLiteral(host) && isASCII(host):
-		var proxyHost atomic.Pointer[string]
-		if proxy != nil {
-			next := proxy
-			proxy = func(req *http.Request) (*url.URL, error) {
-				u, err := next(req)
-				if err != nil || u == nil {
-					return u, err
-				}
-				h := u.Hostname()
-				if !proxyHost.CompareAndSwap(nil, &h) && *proxyHost.Load() != h {
-					return nil, fmt.Errorf("%w: the proxy for this host changed; restart the bridge", errProxyConnect)
-				}
-				return u, nil
-			}
-		}
 		// verifyServer does the verification that InsecureSkipVerify turns
 		// off.
 		cfg.InsecureSkipVerify = true
-		cfg.VerifyConnection = verifyServer(&proxyHost, opts.RootCAs, opts.Log, warned)
+		cfg.VerifyConnection = verifyServer(host, opts.RootCAs, opts.Log, warned)
+	}
+	d := &dialer{
+		next:    opts.Proxy,
+		dial:    (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		roots:   opts.RootCAs,
+		timeout: opts.TLSHandshakeTimeout,
 	}
 	return &tracedTransport{Transport: &http.Transport{
-		Proxy:                  proxy,
+		Proxy:                  d.proxy,
 		OnProxyConnectResponse: checkProxyConnect,
-		DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:            d.dialContext,
 		TLSClientConfig:        cfg,
 		TLSHandshakeTimeout:    opts.TLSHandshakeTimeout,
 		IdleConnTimeout:        90 * time.Second,
@@ -137,24 +128,63 @@ func newTransport(host string, opts ClientOptions, warned *sync.Map) *tracedTran
 	}}
 }
 
-// verifyServer runs Go's standard verification and, only if the host name
-// alone fails, lets a certificate without a DNS subject alternative name
-// match its common name, as mcp-remote does through Node's
+// dialer keeps one transport's proxy route, which must not change, and
+// presents an HTTPS proxy to net/http as an HTTP proxy whose connection it
+// has already secured, so that the transport's TLS settings never meet the
+// proxy.
+type dialer struct {
+	next    func(*http.Request) (*url.URL, error)
+	dial    func(ctx context.Context, network, addr string) (net.Conn, error)
+	roots   *x509.CertPool
+	timeout time.Duration
+
+	route atomic.Pointer[url.URL]
+}
+
+func (d *dialer) proxy(req *http.Request) (*url.URL, error) {
+	if d.next == nil {
+		return nil, nil
+	}
+	u, err := d.next(req)
+	if err != nil || u == nil {
+		return u, err
+	}
+	if !d.route.CompareAndSwap(nil, u) && d.route.Load().String() != u.String() {
+		return nil, fmt.Errorf("%w: the proxy for this host changed; restart the bridge", errProxyConnect)
+	}
+	if u.Scheme != "https" {
+		return u, nil
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	return &url.URL{Scheme: "http", Host: net.JoinHostPort(u.Hostname(), port)}, nil
+}
+
+func (d *dialer) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, err := d.dial(ctx, network, addr)
+	u := d.route.Load()
+	if err != nil || u == nil || u.Scheme != "https" {
+		return conn, err
+	}
+	tc := tls.Client(conn, &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: d.roots, ServerName: u.Hostname()})
+	ctx, cancel := context.WithTimeout(ctx, d.timeout)
+	defer cancel()
+	if err := tc.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return tc, nil
+}
+
+// verifyServer runs Go's standard verification against host and, only if
+// the host name alone fails, lets a certificate without a DNS subject
+// alternative name match its common name, as mcp-remote does through Node's
 // tls.checkServerIdentity. It returns the x509 error so that classify can
 // name it, and warns once per host in warned that matches by common name.
-func verifyServer(proxyHost *atomic.Pointer[string], roots *x509.CertPool, log *slog.Logger, warned *sync.Map) func(tls.ConnectionState) error {
+func verifyServer(host string, roots *x509.CertPool, log *slog.Logger, warned *sync.Map) func(tls.ConnectionState) error {
 	return func(cs tls.ConnectionState) error {
-		host := cs.ServerName
-		if host == "" {
-			// The handshake leaves out an IP address. The server's host is
-			// a name, so this is the handshake with an HTTPS proxy.
-			if p := proxyHost.Load(); p != nil {
-				host = *p
-			}
-		}
-		if host == "" {
-			return errors.New("no host name to verify the certificate against")
-		}
 		if len(cs.PeerCertificates) == 0 {
 			return errors.New("server sent no certificate")
 		}
