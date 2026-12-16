@@ -46,10 +46,16 @@ func newAuthEnv(t *testing.T, config map[string]string) *authEnv {
 
 func newAuthEnvFor(t *testing.T, srv *mockmcp.Server, config map[string]string) *authEnv {
 	t.Helper()
-	as := mockoauth.New(t, srv.URL)
-	srv.Wrap(as.Protect)
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(mockmcp.CAPEM())
+	return newAuthEnvWith(t, srv, mockoauth.New(t, srv.URL), &tls.Config{RootCAs: roots}, config)
+}
+
+// newAuthEnvWith is newAuthEnvFor with an authorization server the caller
+// built, and the TLS config of the browser standing in for the user's.
+func newAuthEnvWith(t *testing.T, srv *mockmcp.Server, as *mockoauth.Server, browserTLS *tls.Config, config map[string]string) *authEnv {
+	t.Helper()
+	srv.Wrap(as.Protect)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), mockmcp.CAPEM(), 0o600); err != nil {
 		t.Fatal(err)
@@ -66,7 +72,7 @@ func newAuthEnvFor(t *testing.T, srv *mockmcp.Server, config map[string]string) 
 	return &authEnv{
 		t: t, mcp: srv, as: as, dir: dir, cfg: cfg,
 		authDir: filepath.Join(dir, "auth"),
-		browser: newBrowser(t, roots),
+		browser: newBrowser(t, browserTLS),
 	}
 }
 
@@ -159,10 +165,10 @@ type browser struct {
 	hold chan struct{}
 }
 
-func newBrowser(t *testing.T, roots *x509.CertPool) *browser {
+func newBrowser(t *testing.T, cfg *tls.Config) *browser {
 	b := &browser{
 		client: &http.Client{
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true},
+			Transport: &http.Transport{TLSClientConfig: cfg, DisableKeepAlives: true},
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

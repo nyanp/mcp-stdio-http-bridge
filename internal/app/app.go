@@ -112,9 +112,18 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	if err != nil {
 		return err
 	}
-	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile(), "transport", cfg.Transport())
+	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile(), "transport", cfg.Transport(),
+		"insecure_skip_tls_verify", cfg.InsecureSkipTLSVerify())
+	if cfg.InsecureSkipTLSVerify() {
+		log.Warn("TLS certificate verification is disabled by insecure_skip_tls_verify; nothing protects this connection against interception")
+	}
 
-	client := bridge.NewHTTPClient(proxy.PerHost(log), cfg.RootCAs())
+	client := bridge.NewHTTPClient(bridge.ClientOptions{
+		Proxy:                 proxy.PerHost(log),
+		RootCAs:               cfg.RootCAs(),
+		Log:                   log,
+		InsecureSkipTLSVerify: cfg.InsecureSkipTLSVerify(),
+	})
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	session := oauth.NewSession(client, oauth.Options{

@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +12,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"net/url"
 	"sync"
 	"time"
 
@@ -74,45 +71,6 @@ type Remote struct {
 var _ mcp.Connection = (*Remote)(nil)
 
 const noResponse = 0
-
-// NewHTTPClient returns the client the bridge uses for the remote server and
-// sign-in. It connects through the proxy that proxy returns for each request,
-// or directly when proxy is nil. It trusts rootCAs, or the operating system's
-// trust store when rootCAs is nil. It bounds connection setup but not response
-// time, because a tool call's SSE response stays open until the tool finishes.
-// It refuses redirects so requests reach only the configured URL. Its errors
-// from the proxy's CONNECT exchange and from TLS handshakes carry sentinels
-// that classify matches.
-func NewHTTPClient(proxy func(*http.Request) (*url.URL, error), rootCAs *x509.CertPool) *http.Client {
-	return &http.Client{
-		Transport: &tracedTransport{
-			Transport: &http.Transport{
-				Proxy:                  proxy,
-				OnProxyConnectResponse: checkProxyConnect,
-				DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-				TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs},
-				TLSHandshakeTimeout:    10 * time.Second,
-				IdleConnTimeout:        90 * time.Second,
-				MaxIdleConnsPerHost:    8,
-				ExpectContinueTimeout:  time.Second,
-				ForceAttemptHTTP2:      true,
-			},
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("redirects are not allowed")
-		},
-	}
-}
-
-func checkProxyConnect(_ context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
-	switch resp.StatusCode {
-	case http.StatusOK:
-		return nil
-	case http.StatusProxyAuthRequired:
-		return ErrProxyAuthRequired
-	}
-	return fmt.Errorf("%w: HTTP %d", errProxyConnect, resp.StatusCode)
-}
 
 func NewRemote(url string, client *http.Client, log *slog.Logger) *Remote {
 	ctx, cancel := context.WithCancel(context.Background())
