@@ -114,7 +114,11 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	}
 	log.Info("starting", "version", version, "config", configPath, "server_url", cfg.ServerURL().Redacted(), "ca_file", cfg.CAFile(), "transport", cfg.Transport())
 
-	client := bridge.NewHTTPClient(proxy.PerHost(log), cfg.RootCAs())
+	client := bridge.NewHTTPClient(bridge.ClientOptions{
+		Proxy:   proxy.PerHost(log),
+		RootCAs: cfg.RootCAs(),
+		Log:     log,
+	})
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	session := oauth.NewSession(client, oauth.Options{

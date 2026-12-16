@@ -42,7 +42,7 @@ func TestLegacySSEEndpointTimeout(t *testing.T) {
 			u, _ := url.Parse(srv.URL)
 			pool := x509.NewCertPool()
 			pool.AppendCertsFromPEM(mockmcp.CAPEM())
-			s := newLegacySSE(u, NewHTTPClient(nil, pool), slog.New(slog.NewTextHandler(io.Discard, nil)), 50*time.Millisecond)
+			s := newLegacySSE(u, NewHTTPClient(ClientOptions{RootCAs: pool}), slog.New(slog.NewTextHandler(io.Discard, nil)), 50*time.Millisecond)
 			defer s.Close()
 
 			id, _ := jsonrpc.MakeID(float64(0))
@@ -70,7 +70,7 @@ func TestLegacySSEEndpointTimeoutExcludesSignIn(t *testing.T) {
 	srv.Wrap(as.Protect)
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(mockmcp.CAPEM())
-	base := NewHTTPClient(nil, pool)
+	base := NewHTTPClient(ClientOptions{RootCAs: pool})
 	browser := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}, DisableKeepAlives: true}}
 	var signingIn sync.WaitGroup
 	t.Cleanup(signingIn.Wait)
@@ -150,7 +150,7 @@ func TestLegacySSEFailureAnswersEveryPendingRequest(t *testing.T) {
 	u, _ := url.Parse(srv.URL)
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(mockmcp.CAPEM())
-	s := NewLegacySSE(u, NewHTTPClient(nil, pool), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s := NewLegacySSE(u, NewHTTPClient(ClientOptions{RootCAs: pool}), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer s.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
