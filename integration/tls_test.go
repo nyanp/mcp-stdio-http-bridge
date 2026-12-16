@@ -2,6 +2,8 @@ package integration
 
 import (
 	"crypto/tls"
+	"net"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -11,6 +13,12 @@ import (
 
 const commonNameWarning = "matched its common name"
 
+// windowsMatchesCommonName is set where TestMain puts the test CA in the
+// Windows root store. Go then verifies with Windows first, and its SSL
+// policy matches the common name of a certificate without a SAN, for an IP
+// address too, before the bridge's own fallback runs.
+var windowsMatchesCommonName = runtime.GOOS == "windows"
+
 func TestCertificateWithoutSANMatchesItsCommonName(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		srv := mockmcp.NewWithTLS(t, mockmcp.TLSOptions{Cert: &mockmcp.CertSpec{CommonName: "localhost"}})
@@ -19,7 +27,7 @@ func TestCertificateWithoutSANMatchesItsCommonName(t *testing.T) {
 		if res := h.call(1, "ping", nil); res.Error != nil {
 			t.Errorf("ping: %v", res.Error)
 		}
-		if logs := h.logText(); !strings.Contains(logs, commonNameWarning) {
+		if logs := h.logText(); !windowsMatchesCommonName && !strings.Contains(logs, commonNameWarning) {
 			t.Errorf("log has no warning about the common name:\n%s", logs)
 		}
 	})
@@ -39,6 +47,9 @@ func TestCertificateHostNameFailures(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			if windowsMatchesCommonName && net.ParseIP(c.host) != nil {
+				t.Skip("Windows matches the common name of an IP address")
+			}
 			forEachMode(t, func(t *testing.T, m mode) {
 				srv := mockmcp.NewWithTLS(t, mockmcp.TLSOptions{Cert: &c.cert})
 				h := startBridge(t, m, atHost(t, srv.URL, c.host))
@@ -97,7 +108,7 @@ func TestSignInWithAuthorizationServerCertificateWithoutSAN(t *testing.T) {
 	h := e.start()
 	e.ready(h)
 	e.wantBrowsers(1)
-	if logs := h.logText(); !strings.Contains(logs, commonNameWarning) {
+	if logs := h.logText(); !windowsMatchesCommonName && !strings.Contains(logs, commonNameWarning) {
 		t.Errorf("log has no warning about the common name:\n%s", logs)
 	}
 }

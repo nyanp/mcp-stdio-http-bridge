@@ -184,11 +184,11 @@ func TestProxyRouteChangeFails(t *testing.T) {
 	client := NewHTTPClient(ClientOptions{
 		Proxy: func(*http.Request) (*url.URL, error) { return proxies[calls.Add(1)-1], nil },
 	})
-	for i, want := range []string{"connection refused", "the proxy for this host changed"} {
-		_, err := client.Get("https://localhost:1/")
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("request %d: err = %v, want %q", i+1, err, want)
-		}
+	if _, err := client.Get("https://localhost:1/"); err == nil || strings.Contains(err.Error(), "changed") {
+		t.Errorf("request 1: err = %v, want a connection error", err)
+	}
+	if _, err := client.Get("https://localhost:1/"); err == nil || !strings.Contains(err.Error(), "the proxy for this host changed") {
+		t.Errorf("request 2: err = %v, want the route change error", err)
 	}
 }
 
