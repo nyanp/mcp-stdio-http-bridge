@@ -54,6 +54,35 @@ func TestCertificateHostNameFailures(t *testing.T) {
 	}
 }
 
+// rejected is untrusted and names no host the bridge connects to, so every
+// part of the verification rejects it.
+var rejected = mockmcp.TLSOptions{Cert: &mockmcp.CertSpec{CommonName: "other.test", UntrustedCA: true}}
+
+func TestInsecureSkipTLSVerifyAcceptsAnyCertificate(t *testing.T) {
+	forEachMode(t, func(t *testing.T, m mode) {
+		srv := mockmcp.NewWithTLS(t, rejected)
+		h := startBridgeWith(t, m, srv.URL, map[string]any{"insecure_skip_tls_verify": true})
+		h.initialize("2025-06-18")
+		if res := h.call(1, "ping", nil); res.Error != nil {
+			t.Errorf("ping: %v", res.Error)
+		}
+		if logs := h.logText(); !strings.Contains(logs, "TLS certificate verification is disabled") {
+			t.Errorf("log has no warning about disabled verification:\n%s", logs)
+		}
+	})
+}
+
+func TestWithoutInsecureSkipTLSVerifyTheSameCertificateFails(t *testing.T) {
+	forEachMode(t, func(t *testing.T, m mode) {
+		srv := mockmcp.NewWithTLS(t, rejected)
+		h := startBridgeWith(t, m, srv.URL, map[string]any{"insecure_skip_tls_verify": false})
+		h.initializeFails()
+		if got := h.errorClass(); got != "tls_unknown_authority" {
+			t.Errorf("class = %q, want tls_unknown_authority", got)
+		}
+	})
+}
+
 func TestSignInWithAuthorizationServerCertificateWithoutSAN(t *testing.T) {
 	srv := mockmcp.New(t)
 	as := mockoauth.NewWithTLS(t, srv.URL, mockmcp.TLSOptions{Cert: &mockmcp.CertSpec{CommonName: "localhost"}})

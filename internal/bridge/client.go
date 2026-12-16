@@ -23,8 +23,11 @@ type ClientOptions struct {
 	// the operating system's trust store.
 	RootCAs *x509.CertPool
 	// Log receives a warning for each host whose certificate matched by its
-	// common name.
+	// common name, and for disabled verification.
 	Log *slog.Logger
+	// InsecureSkipTLSVerify accepts any server certificate, for a server
+	// whose certificate cannot be fixed or trusted.
+	InsecureSkipTLSVerify bool
 	// TLSHandshakeTimeout bounds the TLS handshake. Zero selects 10s.
 	TLSHandshakeTimeout time.Duration
 }
@@ -94,7 +97,9 @@ func newTransport(host string, opts ClientOptions) *tracedTransport {
 		RootCAs:            opts.RootCAs,
 		ServerName:         host,
 		InsecureSkipVerify: true,
-		VerifyConnection:   verifyServer(host, opts.RootCAs, opts.Log),
+	}
+	if !opts.InsecureSkipTLSVerify {
+		cfg.VerifyConnection = verifyServer(host, opts.RootCAs, opts.Log)
 	}
 	return &tracedTransport{Transport: &http.Transport{
 		Proxy:                  opts.Proxy,

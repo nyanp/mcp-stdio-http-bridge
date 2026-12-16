@@ -128,6 +128,30 @@ func TestLoad(t *testing.T) {
 	}
 }
 
+func TestLoadInsecureSkipTLSVerify(t *testing.T) {
+	cfg, err := Load(writeFile(t, `{"server_url":"https://a.example/mcp"}`))
+	if err != nil || cfg.InsecureSkipTLSVerify() {
+		t.Errorf("default InsecureSkipTLSVerify = %v, %v, want false", cfg.InsecureSkipTLSVerify(), err)
+	}
+	for _, want := range []bool{true, false} {
+		cfg, err := Load(writeFile(t, fmt.Sprintf(`{"server_url":"https://a.example/mcp","insecure_skip_tls_verify":%t}`, want)))
+		if err != nil || cfg.InsecureSkipTLSVerify() != want {
+			t.Errorf("%t: InsecureSkipTLSVerify = %v, %v", want, cfg.InsecureSkipTLSVerify(), err)
+		}
+	}
+	for name, body := range map[string]string{
+		"string":   `{"server_url":"https://a.example/mcp","insecure_skip_tls_verify":"true"}`,
+		"number":   `{"server_url":"https://a.example/mcp","insecure_skip_tls_verify":1}`,
+		"null":     `{"server_url":"https://a.example/mcp","insecure_skip_tls_verify":null}`,
+		"key case": `{"server_url":"https://a.example/mcp","Insecure_Skip_TLS_Verify":true}`,
+		"twice":    `{"server_url":"https://a.example/mcp","insecure_skip_tls_verify":true,"insecure_skip_tls_verify":false}`,
+	} {
+		if _, err := Load(writeFile(t, body)); err == nil {
+			t.Errorf("%s: Load succeeded, want error", name)
+		}
+	}
+}
+
 func TestParseClientMetadataURL(t *testing.T) {
 	for _, raw := range []string{
 		"https://example.com/mcp-bridge/client.json",

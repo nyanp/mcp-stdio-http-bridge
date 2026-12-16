@@ -110,11 +110,12 @@ const (
 )
 
 type Config struct {
-	serverURL         *url.URL
-	caFile            string
-	rootCAs           *x509.CertPool
-	clientMetadataURL string
-	transport         Transport
+	serverURL             *url.URL
+	caFile                string
+	rootCAs               *x509.CertPool
+	clientMetadataURL     string
+	transport             Transport
+	insecureSkipTLSVerify bool
 }
 
 // ServerURL returns the validated server URL.
@@ -134,6 +135,10 @@ func (c Config) ClientMetadataURL() string { return c.clientMetadataURL }
 
 // Transport returns the configured transport, TransportAuto by default.
 func (c Config) Transport() Transport { return c.transport }
+
+// InsecureSkipTLSVerify reports whether the bridge accepts any server
+// certificate, false by default.
+func (c Config) InsecureSkipTLSVerify() bool { return c.insecureSkipTLSVerify }
 
 // Load reads and validates the JSON configuration at path. Keys must match
 // exactly, because encoding/json would otherwise accept "SERVER_URL" for
@@ -175,6 +180,12 @@ func Load(path string) (Config, error) {
 				return Config{}, fmt.Errorf("%s: client_metadata_url: %w", path, err)
 			}
 			cfg.clientMetadataURL = u.String()
+		case "insecure_skip_tls_verify":
+			var value *bool
+			if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+				return Config{}, fmt.Errorf("%s: insecure_skip_tls_verify must be true or false", path)
+			}
+			cfg.insecureSkipTLSVerify = *value
 		case "transport":
 			var value string
 			if err := json.Unmarshal(raw, &value); err != nil {
