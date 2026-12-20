@@ -39,7 +39,7 @@ The integration tests drive the bridge over stdio in two ways: the built binary 
 
 ## Config
 
-Without `--config`, the bridge reads `mcp-bridge-config.json` from the executable's directory, or else from the user's home directory. The first file that exists must be valid.
+Without `--config`, the bridge reads `mcp-bridge-config.json` from the executable's directory, or else from the user's home directory. The first file that exists must be valid. It and the `ca_file` below must be UTF-8, with or without a byte order mark.
 
 ```json
 {"server_url": "https://customer.example.com/mcp", "ca_file": "corporate-ca.pem", "transport": "auto"}

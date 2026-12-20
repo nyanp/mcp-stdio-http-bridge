@@ -152,6 +152,30 @@ func TestLoadInsecureSkipTLSVerify(t *testing.T) {
 	}
 }
 
+func TestLoadByteOrderMark(t *testing.T) {
+	cfg, err := Load(writeFile(t, utf8BOM+`{"server_url":"https://a.example/mcp"}`))
+	if err != nil || cfg.ServerURL().String() != "https://a.example/mcp" {
+		t.Errorf("a UTF-8 mark: Load = %v, %v", cfg.ServerURL(), err)
+	}
+	for name, body := range map[string]string{
+		"two marks": utf8BOM + utf8BOM + `{"server_url":"https://a.example/mcp"}`,
+		"mark only": utf8BOM,
+	} {
+		if _, err := Load(writeFile(t, body)); err == nil {
+			t.Errorf("%s: Load succeeded, want error", name)
+		}
+	}
+	for name, body := range map[string]string{
+		"UTF-16LE": utf16(`{"server_url":"https://a.example/mcp"}`, true),
+		"UTF-16BE": utf16(`{"server_url":"https://a.example/mcp"}`, false),
+	} {
+		_, err := Load(writeFile(t, body))
+		if err == nil || !strings.Contains(err.Error(), "save it as UTF-8") {
+			t.Errorf("%s: Load = %v, want an error asking for UTF-8", name, err)
+		}
+	}
+}
+
 func TestParseClientMetadataURL(t *testing.T) {
 	for _, raw := range []string{
 		"https://example.com/mcp-bridge/client.json",
@@ -222,6 +246,23 @@ func TestLoadCAFile(t *testing.T) {
 		cfg, err := Load(writeFile(t, `{"server_url":"https://a.example/mcp"}`))
 		if err != nil || cfg.RootCAs() != nil || cfg.CAFile() != "" {
 			t.Errorf("Load = %v, %v, %q; want no pool and no ca_file", err, cfg.RootCAs(), cfg.CAFile())
+		}
+	})
+
+	t.Run("byte order mark", func(t *testing.T) {
+		cfg, err := load(t, filepath.Join("certs", "ca.pem"), append([]byte(utf8BOM), caPEM...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ca.Verify(x509.VerifyOptions{Roots: cfg.RootCAs()}); err != nil {
+			t.Errorf("the bundle's CA is not trusted: %v", err)
+		}
+	})
+
+	t.Run("UTF-16", func(t *testing.T) {
+		_, err := load(t, filepath.Join("certs", "ca.pem"), []byte(utf16(string(caPEM), true)))
+		if err == nil || !strings.Contains(err.Error(), "save it as UTF-8") {
+			t.Errorf("Load = %v, want an error asking for UTF-8", err)
 		}
 	})
 
@@ -355,6 +396,25 @@ func TestDataDirUnwritable(t *testing.T) {
 	if dir, err := DataDir(exeDir); err == nil {
 		t.Errorf("DataDir = %q, want an error", dir)
 	}
+}
+
+const utf8BOM = "\xef\xbb\xbf"
+
+// utf16 encodes ASCII the way PowerShell 5 writes a redirected file, with a
+// byte order mark.
+func utf16(s string, littleEndian bool) string {
+	out := []byte{0xFE, 0xFF}
+	if littleEndian {
+		out = []byte{0xFF, 0xFE}
+	}
+	for i := range len(s) {
+		if littleEndian {
+			out = append(out, s[i], 0)
+		} else {
+			out = append(out, 0, s[i])
+		}
+	}
+	return string(out)
 }
 
 func writeFile(t *testing.T, body string) string {
