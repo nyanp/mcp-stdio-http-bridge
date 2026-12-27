@@ -268,7 +268,7 @@ func TestOAuthFirstSignIn(t *testing.T) {
 			if !strings.Contains(h.logText(), raw) {
 				t.Errorf("the log does not hold the full authorization URL %q:\n%s", raw, h.logText())
 			}
-			if got := signInURL(t, h.p.stderr.String()); got != raw {
+			if got := signInURL(t, h); got != raw {
 				t.Errorf("stderr offers %q, want the full authorization URL %q", got, raw)
 			}
 			for k, want := range map[string]string{
@@ -373,13 +373,9 @@ var signInLine = regexp.MustCompile(`(?m)^mcp-bridge: to sign in, open this URL 
 
 // signInURL returns the authorization URL the bridge offered on stderr, which
 // Claude Desktop keeps in its own log for the MCP server.
-func signInURL(t *testing.T, stderr string) string {
+func signInURL(t *testing.T, h *host) string {
 	t.Helper()
-	m := signInLine.FindStringSubmatch(stderr)
-	if m == nil {
-		t.Fatalf("stderr offers no sign-in URL:\n%s", stderr)
-	}
-	return m[1]
+	return h.p.stderr.match(t, signInLine)[1]
 }
 
 func TestOAuthBrowserThatCannotOpenKeepsWaiting(t *testing.T) {
@@ -389,7 +385,7 @@ func TestOAuthBrowserThatCannotOpenKeepsWaiting(t *testing.T) {
 	h.sendMsg(mockmcp.Request(0, "initialize", initParams()))
 
 	tried := within(t, "a browser attempt", e.browser.attempts)
-	offered := signInURL(t, h.p.stderr.String())
+	offered := signInURL(t, h)
 	if offered != tried {
 		t.Fatalf("stderr offers %q, want the URL the bridge tried to open, %q", offered, tried)
 	}
@@ -404,9 +400,7 @@ func TestOAuthBrowserThatCannotOpenKeepsWaiting(t *testing.T) {
 	if logs := h.logText(); !strings.Contains(logs, `level=WARN msg="could not open the browser`) {
 		t.Errorf("the log has no warning about the browser:\n%s", logs)
 	}
-	if !strings.Contains(h.p.stderr.String(), "could not open the browser (no default browser); open the URL above manually") {
-		t.Errorf("stderr does not say to open the URL manually:\n%s", h.p.stderr.String())
-	}
+	h.p.stderr.match(t, regexp.MustCompile(regexp.QuoteMeta("could not open the browser (no default browser); open the URL above manually")))
 	h.stop()
 }
 

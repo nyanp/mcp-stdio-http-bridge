@@ -126,12 +126,13 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	})
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
+	notify := stderrNotices(ctx, std.Stderr, log)
 	session := oauth.NewSession(client, oauth.Options{
 		ServerURL:         cfg.ServerURL().String(),
 		ClientMetadataURL: cfg.ClientMetadataURL(),
 		Store:             std.store(),
 		OpenBrowser:       std.OpenBrowser,
-		Notify:            func(line string) { fmt.Fprintf(std.Stderr, "mcp-bridge: %s\n", line) },
+		Notify:            notify,
 		AuthTimeout:       authTimeout,
 		OnFatal:           stop,
 		Version:           version,
@@ -250,4 +251,28 @@ func printVersion(w io.Writer) {
 	fmt.Fprintf(w, "built: %s\n", buildDate)
 	fmt.Fprintf(w, "go: %s %s/%s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(w, "mcp protocol versions (tested): %s\n", strings.Join(TestedProtocolVersions, ", "))
+}
+
+// stderrNotices writes each line to stderr from a goroutine of its own, so a
+// host that stops reading stderr cannot hold up sign-in or shutdown. A line
+// that does not fit behind a stalled write is dropped; the log has it too.
+func stderrNotices(ctx context.Context, stderr io.Writer, log *slog.Logger) func(string) {
+	lines := make(chan string, 8)
+	go func() {
+		for {
+			select {
+			case line := <-lines:
+				fmt.Fprintf(stderr, "mcp-bridge: %s\n", line)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return func(line string) {
+		select {
+		case lines <- line:
+		default:
+			log.Warn("stderr is not being read; dropped a notice")
+		}
+	}
 }
