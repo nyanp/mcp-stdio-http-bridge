@@ -218,8 +218,7 @@ func (s *Server) Stats() Stats {
 }
 
 // Secrets returns every token, code, client secret, and PKCE verifier the
-// server has issued or received. The state is not among them: it travels in
-// the authorization URL, which the bridge logs so the user can open it.
+// server has issued or received.
 func (s *Server) Secrets() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()

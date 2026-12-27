@@ -512,7 +512,6 @@ func (b *syncBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-// match waits until the buffer holds a match for re and returns it.
 func (b *syncBuffer) match(t *testing.T, re *regexp.Regexp) []string {
 	t.Helper()
 	deadline := time.After(10 * time.Second)

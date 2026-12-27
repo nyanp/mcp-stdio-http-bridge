@@ -215,8 +215,6 @@ func (b *browser) open(rawURL string) error {
 	return nil
 }
 
-// visit is what the user does with the URL: fetch it and follow the one
-// redirect back to the bridge's callback.
 func (b *browser) visit(rawURL string) {
 	resp, err := b.client.Get(rawURL)
 	if err != nil {
@@ -230,8 +228,6 @@ func (b *browser) visit(rawURL string) {
 	}
 }
 
-// refuseToOpen makes open fail as ShellExecute does on a host with no usable
-// default browser, leaving the URL for the user to open by hand.
 func (b *browser) refuseToOpen(err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -371,8 +367,6 @@ func TestOAuthFailedSignInIsNotRetried(t *testing.T) {
 
 var signInLine = regexp.MustCompile(`(?m)^mcp-bridge: to sign in, open this URL in your browser: (\S+)$`)
 
-// signInURL returns the authorization URL the bridge offered on stderr, which
-// Claude Desktop keeps in its own log for the MCP server.
 func signInURL(t *testing.T, h *host) string {
 	t.Helper()
 	return h.p.stderr.match(t, signInLine)[1]

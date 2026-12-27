@@ -96,8 +96,6 @@ func TestOAuthStalledStderrDoesNotHoldShutdown(t *testing.T) {
 	within(t, "browser launch attempt", e.browser.attempts)
 	within(t, "blocked browser failure warning", stderr.entered)
 
-	// The OAuth goroutine is now inside the new warning write.
-	// EOF must still allow the bridge to shut down.
 	if err := stdinW.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -253,9 +253,6 @@ func printVersion(w io.Writer) {
 	fmt.Fprintf(w, "mcp protocol versions (tested): %s\n", strings.Join(TestedProtocolVersions, ", "))
 }
 
-// stderrNotices writes each line to stderr from a goroutine of its own, so a
-// host that stops reading stderr cannot hold up sign-in or shutdown. A line
-// that does not fit behind a stalled write is dropped; the log has it too.
 func stderrNotices(ctx context.Context, stderr io.Writer, log *slog.Logger) func(string) {
 	lines := make(chan string, 8)
 	go func() {
