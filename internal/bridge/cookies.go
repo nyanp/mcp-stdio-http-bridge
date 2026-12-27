@@ -27,6 +27,8 @@ func WithCookies(base *http.Client, server *url.URL, log *slog.Logger) *http.Cli
 		log = slog.New(slog.DiscardHandler)
 	}
 	c := *base
+	// A jar would keep cookies outside the origin check.
+	c.Jar = nil
 	c.Transport = &cookieTransport{base: rt, store: newCookieStore(origin(server), log)}
 	return &c
 }
@@ -41,9 +43,11 @@ func (t *cookieTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return t.base.RoundTrip(req)
 	}
 	path := requestPath(req.URL)
-	if header := t.store.header(path); header != "" && req.Header.Get("Cookie") == "" {
-		req = req.Clone(req.Context())
-		req.Header.Set("Cookie", header)
+	if _, set := req.Header["Cookie"]; !set {
+		if header := t.store.header(path); header != "" {
+			req = req.Clone(req.Context())
+			req.Header.Set("Cookie", header)
+		}
 	}
 	resp, err := t.base.RoundTrip(req)
 	if err == nil {
@@ -83,7 +87,8 @@ type cookieStore struct {
 type cookieKey struct{ name, path string }
 
 type storedCookie struct {
-	value string
+	value  string
+	quoted bool
 	// expires is zero for a session cookie, which lasts as long as the
 	// bridge runs.
 	expires time.Time
@@ -114,7 +119,7 @@ func (s *cookieStore) capture(path string, cookies []*http.Cookie) {
 			delete(s.stored, key)
 			continue
 		}
-		s.stored[key] = storedCookie{value: c.Value, expires: expires}
+		s.stored[key] = storedCookie{value: c.Value, quoted: c.Quoted, expires: expires}
 		names = append(names, c.Name)
 	}
 	if len(names) > 0 {
@@ -148,7 +153,8 @@ func (s *cookieStore) header(path string) string {
 		if header.Len() > 0 {
 			header.WriteString("; ")
 		}
-		header.WriteString(k.name + "=" + s.stored[k].value)
+		c := s.stored[k]
+		header.WriteString((&http.Cookie{Name: k.name, Value: c.value, Quoted: c.quoted}).String())
 	}
 	return header.String()
 }
@@ -161,20 +167,25 @@ func expiry(c *http.Cookie, now time.Time) (expires time.Time, gone bool) {
 	case c.MaxAge < 0:
 		return time.Time{}, true
 	case c.MaxAge > 0:
-		return now.Add(time.Duration(c.MaxAge) * time.Second), false
+		return now.Add(time.Duration(min(c.MaxAge, maxCookieAge)) * time.Second), false
 	case c.Expires.IsZero():
 		return time.Time{}, false
 	}
 	return c.Expires, !c.Expires.After(now)
 }
 
-// requestPath is the path RFC 6265 matches against. A URL with no path
-// matches as "/".
+// maxCookieAge is RFC 6265bis's 400-day cap, which also keeps a huge Max-Age
+// from overflowing time.Duration into the past.
+const maxCookieAge = 400 * 24 * 60 * 60
+
+// requestPath is the escaped path RFC 6265 matches against, so %2F is not a
+// separator. A URL with no path matches as "/".
 func requestPath(u *url.URL) string {
-	if !strings.HasPrefix(u.Path, "/") {
+	p := u.EscapedPath()
+	if !strings.HasPrefix(p, "/") {
 		return "/"
 	}
-	return u.Path
+	return p
 }
 
 // defaultCookiePath is RFC 6265 5.1.4: a cookie with no usable Path covers

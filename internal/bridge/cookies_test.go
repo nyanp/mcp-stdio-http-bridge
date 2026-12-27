@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -159,5 +161,128 @@ func TestCookieValuesAreNotLogged(t *testing.T) {
 	exchange(t, client, rec, cookieServer)
 	if !strings.Contains(out.String(), "lb") || strings.Contains(out.String(), value) {
 		t.Errorf("log = %q, want the cookie name and not its value", out.String())
+	}
+}
+
+func TestCookiesKeepAnEmptyCookieHeader(t *testing.T) {
+	client, rec := cookieClient(t, nil)
+	exchange(t, client, rec, cookieServer, "lb=node-1; Path=/")
+
+	req, err := http.NewRequest(http.MethodGet, cookieServer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Cookie", "")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if rec.last != "" {
+		t.Fatalf("explicitly empty Cookie was overwritten: got %q, want empty",
+			rec.last)
+	}
+}
+
+func TestCookiePathMatchesTheEscapedPath(t *testing.T) {
+	client, rec := cookieClient(t, nil)
+	exchange(t, client, rec, cookieServer, "lb=node-1; Path=/mcp")
+
+	const encoded = "https://mcp.example.test/mcp%2Fadmin"
+
+	if got := exchange(t, client, rec, encoded); got != "" {
+		t.Fatalf("encoded slash expanded cookie scope: got %q, want no cookie",
+			got)
+	}
+
+	const child = "https://mcp.example.test/mcp/admin"
+	if got := exchange(t, client, rec, child); got != "lb=node-1" {
+		t.Fatalf("literal child path got %q, want lb=node-1", got)
+	}
+}
+
+func TestCookieHugeMaxAgeDoesNotExpire(t *testing.T) {
+	if strconv.IntSize != 64 {
+		t.Skip("requires a 64-bit int, as used on windows/amd64")
+	}
+
+	client, rec := cookieClient(t, nil)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	client.Transport.(*cookieTransport).store.now = func() time.Time {
+		return now
+	}
+
+	exchange(t, client, rec, cookieServer,
+		"lb=node-1; Path=/; Max-Age=10000000000")
+
+	now = now.Add(time.Second)
+
+	if got := exchange(t, client, rec, cookieServer); got != "lb=node-1" {
+		t.Fatalf("positive Max-Age overflowed: got %q after one second, want lb=node-1",
+			got)
+	}
+}
+
+func TestCookieKeepsQuotes(t *testing.T) {
+	const setCookie = `lb="node-1"; Path=/`
+	const want = `lb="node-1"`
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	legacyRec := &cookieRecorder{}
+	legacy := &http.Client{
+		Transport: legacyRec,
+		Jar:       jar,
+	}
+
+	exchange(t, legacy, legacyRec, cookieServer, setCookie)
+	previous := exchange(t, legacy, legacyRec, cookieServer)
+	if previous != want {
+		t.Fatalf("legacy jar baseline got %q, want %q", previous, want)
+	}
+
+	client, rec := cookieClient(t, nil)
+	exchange(t, client, rec, cookieServer, setCookie)
+	got := exchange(t, client, rec, cookieServer)
+
+	if got != previous {
+		t.Fatalf("quoted cookie changed during replay: got %q, legacy jar sent %q",
+			got, previous)
+	}
+}
+
+func TestWithCookiesDropsAJar(t *testing.T) {
+	server, err := url.Parse(cookieServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := &cookieRecorder{}
+	base := &http.Client{
+		Transport: rec,
+		Jar:       jar,
+	}
+	client := WithCookies(base, server, nil)
+
+	exchange(t, client, rec, cookieServer, "lb=node-1; Path=/")
+
+	if got := exchange(t, client, rec, cookieServer); got != "lb=node-1" {
+		t.Fatalf("same-origin replay got %q, want lb=node-1", got)
+	}
+
+	const otherOrigin = "https://mcp.example.test:8443/oauth/token"
+	if got := exchange(t, client, rec, otherOrigin); got != "" {
+		t.Fatalf("existing jar bypassed origin isolation: got %q on another port",
+			got)
 	}
 }
