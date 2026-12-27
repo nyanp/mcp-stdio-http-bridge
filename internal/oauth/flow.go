@@ -91,9 +91,14 @@ func (s *Session) signIn(ctx context.Context, d demand, granted []string) (opene
 	authURL.RawQuery = q.Encode()
 
 	cb.serve(state, meta.Issuer, meta.AuthorizationResponseIssParameterSupported)
-	s.log.Info("opening the browser to sign in", "authorization_server", authURL.Host, "redirect_uri", cb.redirectURI)
+	// The URL carries the state and the PKCE challenge, never a secret, and
+	// it is the only way to sign in when the browser does not open or opens
+	// in the wrong profile or on the wrong machine.
+	s.log.Info("opening the browser to sign in", "url", authURL.String(), "redirect_uri", cb.redirectURI)
+	s.notify("to sign in, open this URL in your browser: " + authURL.String())
 	if err := s.opts.OpenBrowser(authURL.String()); err != nil {
-		return true, fmt.Errorf("open the browser: %w", err)
+		s.log.Warn("could not open the browser; open the sign-in URL above manually", "err", err)
+		s.notify(fmt.Sprintf("could not open the browser (%v); open the URL above manually", err))
 	}
 	code, err := cb.wait(ctx, s.opts.AuthTimeout)
 	if err != nil {

@@ -131,6 +131,7 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 		ClientMetadataURL: cfg.ClientMetadataURL(),
 		Store:             std.store(),
 		OpenBrowser:       std.OpenBrowser,
+		Notify:            func(line string) { fmt.Fprintf(std.Stderr, "mcp-bridge: %s\n", line) },
 		AuthTimeout:       authTimeout,
 		OnFatal:           stop,
 		Version:           version,

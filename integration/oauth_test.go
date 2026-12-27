@@ -8,12 +8,14 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -160,9 +162,12 @@ type browser struct {
 	done   chan struct{}
 	wg     sync.WaitGroup
 
-	mu   sync.Mutex
-	urls []string
-	hold chan struct{}
+	attempts chan string
+
+	mu     sync.Mutex
+	urls   []string
+	hold   chan struct{}
+	refuse error
 }
 
 func newBrowser(t *testing.T, cfg *tls.Config) *browser {
@@ -173,7 +178,8 @@ func newBrowser(t *testing.T, cfg *tls.Config) *browser {
 				return http.ErrUseLastResponse
 			},
 		},
-		done: make(chan struct{}),
+		done:     make(chan struct{}),
+		attempts: make(chan string, 16),
 	}
 	t.Cleanup(func() {
 		close(b.done)
@@ -185,8 +191,15 @@ func newBrowser(t *testing.T, cfg *tls.Config) *browser {
 func (b *browser) open(rawURL string) error {
 	b.mu.Lock()
 	b.urls = append(b.urls, rawURL)
-	hold := b.hold
+	hold, refuse := b.hold, b.refuse
 	b.mu.Unlock()
+	select {
+	case b.attempts <- rawURL:
+	default:
+	}
+	if refuse != nil {
+		return refuse
+	}
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
@@ -197,18 +210,32 @@ func (b *browser) open(rawURL string) error {
 				return
 			}
 		}
-		resp, err := b.client.Get(rawURL)
-		if err != nil {
-			return
-		}
-		resp.Body.Close()
-		if loc := resp.Header.Get("Location"); loc != "" {
-			if resp, err := b.client.Get(loc); err == nil {
-				resp.Body.Close()
-			}
-		}
+		b.visit(rawURL)
 	}()
 	return nil
+}
+
+// visit is what the user does with the URL: fetch it and follow the one
+// redirect back to the bridge's callback.
+func (b *browser) visit(rawURL string) {
+	resp, err := b.client.Get(rawURL)
+	if err != nil {
+		return
+	}
+	resp.Body.Close()
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if resp, err := b.client.Get(loc); err == nil {
+			resp.Body.Close()
+		}
+	}
+}
+
+// refuseToOpen makes open fail as ShellExecute does on a host with no usable
+// default browser, leaving the URL for the user to open by hand.
+func (b *browser) refuseToOpen(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refuse = err
 }
 
 func (b *browser) holdNext() (release func()) {
@@ -237,6 +264,13 @@ func TestOAuthFirstSignIn(t *testing.T) {
 			h.callOK(1, "tools/call")
 
 			q := e.wantBrowsers(1)[0]
+			raw := e.browser.opened()[0]
+			if !strings.Contains(h.logText(), raw) {
+				t.Errorf("the log does not hold the full authorization URL %q:\n%s", raw, h.logText())
+			}
+			if got := signInURL(t, h.p.stderr.String()); got != raw {
+				t.Errorf("stderr offers %q, want the full authorization URL %q", got, raw)
+			}
 			for k, want := range map[string]string{
 				"response_type":         "code",
 				"code_challenge_method": "S256",
@@ -333,6 +367,57 @@ func TestOAuthFailedSignInIsNotRetried(t *testing.T) {
 			h.stop()
 		})
 	}
+}
+
+var signInLine = regexp.MustCompile(`(?m)^mcp-bridge: to sign in, open this URL in your browser: (\S+)$`)
+
+// signInURL returns the authorization URL the bridge offered on stderr, which
+// Claude Desktop keeps in its own log for the MCP server.
+func signInURL(t *testing.T, stderr string) string {
+	t.Helper()
+	m := signInLine.FindStringSubmatch(stderr)
+	if m == nil {
+		t.Fatalf("stderr offers no sign-in URL:\n%s", stderr)
+	}
+	return m[1]
+}
+
+func TestOAuthBrowserThatCannotOpenKeepsWaiting(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	e.browser.refuseToOpen(errors.New("no default browser"))
+	h := e.start()
+	h.sendMsg(mockmcp.Request(0, "initialize", initParams()))
+
+	tried := within(t, "a browser attempt", e.browser.attempts)
+	offered := signInURL(t, h.p.stderr.String())
+	if offered != tried {
+		t.Fatalf("stderr offers %q, want the URL the bridge tried to open, %q", offered, tried)
+	}
+	if !strings.Contains(h.logText(), tried) {
+		t.Fatalf("the log does not hold the authorization URL:\n%s", h.logText())
+	}
+	e.browser.visit(offered)
+	if res := h.response(0); res.Error != nil {
+		t.Fatalf("initialize after a sign-in the user opened by hand: %v", res.Error)
+	}
+	h.callOK(1, "ping")
+	if logs := h.logText(); !strings.Contains(logs, `level=WARN msg="could not open the browser`) {
+		t.Errorf("the log has no warning about the browser:\n%s", logs)
+	}
+	if !strings.Contains(h.p.stderr.String(), "could not open the browser (no default browser); open the URL above manually") {
+		t.Errorf("stderr does not say to open the URL manually:\n%s", h.p.stderr.String())
+	}
+	h.stop()
+}
+
+func TestOAuthBrowserThatCannotOpenStillTimesOut(t *testing.T) {
+	e := newAuthEnv(t, nil)
+	e.browser.refuseToOpen(errors.New("no default browser"))
+	h := e.start("--auth-timeout", "300ms")
+	h.callErr(0, "initialize", initParams(), "401", "no sign-in within 300ms", "restart the MCP server")
+	h.callErr(1, "initialize", initParams(), "restart the MCP server")
+	e.wantBrowsers(1)
+	h.stop()
 }
 
 func TestOAuthSecurityFailuresStopTheBridge(t *testing.T) {

@@ -30,7 +30,7 @@ Flags:
 - `--log-file PATH` writes logs here. The default is `mcp-bridge-data\<user SID>\logs\mcp-bridge.log` in the executable's folder.
 - `--debug` logs the method and ID of each message. It never logs parameters or results.
 - `--version` prints the version, commit, build time, Go version, and tested MCP protocol versions.
-- `--auth-timeout DURATION` limits how long a browser sign-in may take. The default is `5m`. After a failed sign-in, the bridge opens no browser again until it restarts.
+- `--auth-timeout DURATION` limits how long a browser sign-in may take. The default is `5m`. Before opening the browser the bridge writes the full authorization URL to the log and to stderr, so you can sign in by opening it yourself when no browser opens or the wrong one does. After a failed sign-in, the bridge opens no browser again until it restarts.
 - `--reset-auth` deletes the saved sign-in for the configured server and exits. Sign-ins are saved per server URL in `mcp-bridge-data\<user SID>\auth` next to the executable, encrypted with DPAPI for the current user.
 
 stdout carries only MCP messages. The bridge exits with 0 when stdin closes, 1 on a config error, a fatal remote error, or a sign-in that fails a security check, and 2 on bad arguments.

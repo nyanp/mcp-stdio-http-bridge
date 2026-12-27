@@ -217,8 +217,9 @@ func (s *Server) Stats() Stats {
 	return s.stats
 }
 
-// Secrets returns every token, code, client secret, PKCE verifier, and state
-// the server has issued or received.
+// Secrets returns every token, code, client secret, and PKCE verifier the
+// server has issued or received. The state is not among them: it travels in
+// the authorization URL, which the bridge logs so the user can open it.
 func (s *Server) Secrets() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -329,7 +330,6 @@ func (s *Server) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	s.stats.Authorizations++
 	state, redirectURI := q.Get("state"), q.Get("redirect_uri")
-	s.secrets = append(s.secrets, state)
 	if !s.redirectAllowed(q.Get("client_id"), redirectURI) {
 		s.problem("authorize: redirect_uri %q is not registered for client %q", redirectURI, q.Get("client_id"))
 		http.Error(w, "bad redirect_uri", http.StatusBadRequest)

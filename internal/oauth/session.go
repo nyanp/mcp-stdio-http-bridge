@@ -72,7 +72,12 @@ type Options struct {
 	ClientMetadataURL string
 	Store             Store
 	OpenBrowser       func(url string) error
-	AuthTimeout       time.Duration
+	// Notify reports a line the user may have to act on, such as the URL to
+	// sign in at. The bridge writes it to stderr, which Claude Desktop keeps
+	// in its own log for this MCP server, so it reaches a user who never
+	// opens the bridge log.
+	Notify      func(line string)
+	AuthTimeout time.Duration
 	// OnFatal is called with an error wrapping ErrSecurity.
 	OnFatal func(error)
 	// Version is the software_version sent in client registration.
@@ -128,6 +133,12 @@ func NewSession(httpClient *http.Client, opts Options) *Session {
 		s.log.Info("using the saved sign-in", "issuer", s.rec.Issuer)
 	}
 	return s
+}
+
+func (s *Session) notify(line string) {
+	if s.opts.Notify != nil {
+		s.opts.Notify(line)
+	}
 }
 
 func (s *Session) bearer(ctx context.Context) (string, uint64) {
