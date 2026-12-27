@@ -43,6 +43,9 @@ type Header struct {
 	Method          string
 	SessionID       string
 	ProtocolVersion string
+	// All is every header of the request. String leaves it out: a test that
+	// sends credentials keeps them out of its failure messages.
+	All http.Header
 }
 
 // TLSServer is an HTTPS server whose certificate comes from the test CA.
@@ -300,6 +303,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		Method:          r.Method,
 		SessionID:       r.Header.Get("Mcp-Session-Id"),
 		ProtocolVersion: r.Header.Get("Mcp-Protocol-Version"),
+		All:             r.Header.Clone(),
 	})
 	expired := s.expired && r.Header.Get("Mcp-Session-Id") != ""
 	getStatus := s.getStatus

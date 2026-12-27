@@ -57,6 +57,16 @@ The bridge uses `HTTPS_PROXY` and `NO_PROXY` if `HTTPS_PROXY` is set, and otherw
 
 `client_metadata_url` is optional. It is the `https` URL of an OAuth client ID metadata document. If the authorization server supports these documents, the URL is the bridge's client ID. Otherwise the bridge registers a client with dynamic client registration. The document must allow the redirect URI `http://127.0.0.1:{port}/oauth/callback`, and the log shows the port in use.
 
+`headers` is optional. It is an object of extra headers to send with every request to the MCP server, for a server that wants an API key, a gateway token, or a tenant name. `${NAME}` in a value is replaced by the environment variable `NAME`, so a credential can stay out of the config file; a variable that is unset or empty is an error, and nothing else is expanded.
+
+```json
+{"server_url": "https://customer.example.com/mcp", "headers": {"X-Tenant": "acme", "Authorization": "Bearer ${MCP_TOKEN}"}}
+```
+
+A name must be a token of letters, digits, and ``!#$%&'*+-.^_`|~``, and two names that differ only in case are an error. A value cannot be empty, contain a control character, or begin or end with a space or a tab. The bridge refuses the headers it sets itself and the ones a value would break: `Accept`, `Accept-Encoding`, `Connection`, `Content-Length`, `Content-Type`, `Host`, `Keep-Alive`, `Last-Event-ID`, `Mcp-Protocol-Version`, `Mcp-Session-Id`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, and `Upgrade`. `Authorization` and `Cookie` are allowed; a `Cookie` is sent in addition to the cookies the server itself set.
+
+These headers go to the MCP server alone, never to an authorization server, to metadata, or to a token or client registration endpoint, even when one of those shares the MCP server's host. If the server answers 401 anyway, the browser sign-in runs as usual, and from then on the access token replaces a configured `Authorization` header. The log names the configured headers with `--debug`, and never their values.
+
 `transport` is optional:
 
 - `auto` (default) sends `initialize` as Streamable HTTP. If the server answers with a 4xx status other than 401 or 403, the bridge opens an SSE stream at the same URL instead. The log names the transport it chose.
