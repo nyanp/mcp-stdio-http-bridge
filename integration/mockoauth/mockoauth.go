@@ -108,7 +108,7 @@ func NewWithTLS(t testing.TB, resource string, tlsOpts mockmcp.TLSOptions) *Serv
 	mux.HandleFunc("POST /oauth/register", s.serveRegister)
 	mux.HandleFunc("GET /oauth/authorize", s.serveAuthorize)
 	mux.HandleFunc("POST /oauth/token", s.serveToken)
-	s.TLSServer = mockmcp.StartTLS(t, mux, tlsOpts)
+	s.TLSServer = mockmcp.StartTLS(t, s.refuseCookies(mux), tlsOpts)
 	s.Issuer = s.Origin + "/oauth"
 	s.ResetMetadata()
 	t.Cleanup(func() {
@@ -223,6 +223,21 @@ func (s *Server) Secrets() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.secrets)
+}
+
+// refuseCookies fails the test if the bridge sent a cookie to the
+// authorization server. A cookie the MCP server set belongs to that origin
+// alone, and a store that honored Domain, or that ignored the port as a
+// browser does, would leak it here.
+func (s *Server) refuseCookies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" {
+			s.mu.Lock()
+			s.problem("%s %s carried a Cookie header", r.Method, r.URL.Path)
+			s.mu.Unlock()
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Protect serves the protected resource metadata and lets through only

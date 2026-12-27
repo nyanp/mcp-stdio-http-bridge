@@ -10,7 +10,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptrace"
 	"net/url"
 	"strings"
@@ -65,22 +64,18 @@ type LegacySSE struct {
 var _ mcp.Connection = (*LegacySSE)(nil)
 
 // NewLegacySSE returns a connection that opens the event stream at u on the
-// first Write. The connection keeps the cookies the server sets, so a load
-// balancer that pins the session by cookie sends the POSTs to the node that
-// holds the stream.
+// first Write. A load balancer that pins the session by cookie sends the
+// POSTs to the node that holds the stream, as long as client keeps cookies;
+// see WithCookies.
 func NewLegacySSE(u *url.URL, client *http.Client, log *slog.Logger) *LegacySSE {
 	return newLegacySSE(u, client, log, defaultEndpointTimeout)
 }
 
 func newLegacySSE(u *url.URL, client *http.Client, log *slog.Logger, endpointTimeout time.Duration) *LegacySSE {
-	c := *client
-	if c.Jar == nil {
-		c.Jar, _ = cookiejar.New(nil)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &LegacySSE{
 		url:             u,
-		client:          &c,
+		client:          client,
 		log:             log,
 		endpointTimeout: endpointTimeout,
 		ctx:             ctx,
