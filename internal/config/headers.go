@@ -12,8 +12,6 @@ import (
 	"strings"
 )
 
-// envRef matches the only placeholder a header value may use. mcp-remote
-// accepts the same syntax.
 var envRef = regexp.MustCompile(`\$\{([^}]*)\}`)
 
 // refusedHeaders are the headers the bridge or the transport sets itself,
@@ -27,11 +25,6 @@ var refusedHeaders = []string{
 	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
 }
 
-// parseHeaders validates the headers object and expands ${NAME} in each value
-// from the environment. Names come back canonical, because net/http matches
-// Authorization and User-Agent only in that spelling. Its errors never quote a
-// value, because a header value is a credential more often than not; the
-// names are safe, and the log repeats them at debug level.
 func parseHeaders(raw json.RawMessage) (map[string]string, error) {
 	fields, err := decodeObject(raw)
 	if err != nil {
@@ -42,7 +35,6 @@ func parseHeaders(raw json.RawMessage) (map[string]string, error) {
 	}
 	headers := make(map[string]string, len(fields))
 	byCanonical := map[string]string{}
-	// Sorted, so a config with two problems always reports the same one.
 	for _, name := range slices.Sorted(maps.Keys(fields)) {
 		if !validHeaderName(name) {
 			return nil, fmt.Errorf("%q is not a valid header name", name)
@@ -71,9 +63,6 @@ func parseHeaders(raw json.RawMessage) (map[string]string, error) {
 	return headers, nil
 }
 
-// expandEnv replaces every ${NAME} with the environment variable NAME. An
-// unset variable is an error, unlike in mcp-remote, which leaves the
-// placeholder in the value and sends it as the credential.
 func expandEnv(value string) (string, error) {
 	var bad error
 	expanded := envRef.ReplaceAllStringFunc(value, func(ref string) string {
@@ -85,8 +74,6 @@ func expandEnv(value string) (string, error) {
 		case !ok:
 			bad = fmt.Errorf("environment variable %s is not set", name)
 		case env == "":
-			// Refused for the same reason as an unset one: an empty value
-			// here means an empty credential on the wire.
 			bad = fmt.Errorf("environment variable %s is empty", name)
 		}
 		return env
@@ -94,7 +81,6 @@ func expandEnv(value string) (string, error) {
 	return expanded, bad
 }
 
-// tokenPunctuation is the punctuation an RFC 9110 token may contain.
 const tokenPunctuation = "!#$%&'*+-.^_`|~"
 
 // validHeaderName reports whether name is an RFC 9110 token.
@@ -112,10 +98,6 @@ func validHeaderName(name string) bool {
 	return true
 }
 
-// validHeaderValue accepts what net/http sends, except that it also refuses
-// an empty value and one that begins or ends with a space or a tab. Trimming
-// whitespace away silently, or sending an empty credential, would hide a typo
-// in the config or in the environment it reads.
 func validHeaderValue(value string) error {
 	if value == "" {
 		return errors.New("value is empty")

@@ -10,8 +10,6 @@ import (
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
 )
 
-// tenantHeader is a header a gateway might select a tenant by, and the
-// environment variable its value comes from.
 const (
 	tenantHeader = "X-Tenant"
 	tenantEnv    = "MCP_BRIDGE_TEST_TENANT"
@@ -68,10 +66,6 @@ func TestConfiguredHeadersReachEveryRequest(t *testing.T) {
 	}
 }
 
-// TestConfiguredCookieJoinsTheSessionCookie covers a legacy server behind a
-// load balancer that pins the session: mockmcp answers 400 to a POST without
-// the cookie it set on the event stream, so a configured Cookie that replaced
-// the jar's would end the session.
 func TestConfiguredCookieJoinsTheSessionCookie(t *testing.T) {
 	forEachMode(t, func(t *testing.T, m mode) {
 		srv := mockmcp.NewLegacy(t)
@@ -124,8 +118,6 @@ func TestConfiguredHeadersNeverReachTheAuthorizationServer(t *testing.T) {
 		}
 		break
 	}
-	// Metadata, registration and the token endpoint at least, so the check
-	// above is not vacuous.
 	if elsewhere < 3 {
 		t.Errorf("the sign-in made %d requests off the MCP endpoint, want at least 3", elsewhere)
 	}
@@ -139,9 +131,6 @@ func TestConfiguredHeadersNeverReachTheAuthorizationServer(t *testing.T) {
 	}
 }
 
-// TestOAuthBearerReplacesConfiguredAuthorization pins the rule that a
-// configured Authorization is what the bridge sends until a sign-in
-// completes, and never after.
 func TestOAuthBearerReplacesConfiguredAuthorization(t *testing.T) {
 	const configured = "Bearer configured-and-refused"
 	e := newAuthEnv(t, map[string]any{"headers": map[string]any{"Authorization": configured}})
@@ -149,8 +138,6 @@ func TestOAuthBearerReplacesConfiguredAuthorization(t *testing.T) {
 	e.mcp.Wrap(func(next http.Handler) http.Handler {
 		protected := e.as.Protect(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// The MCP endpoint alone: the protected resource metadata next to
-			// it is fetched without any credentials.
 			if r.URL.Path == "/mcp" {
 				select {
 				case sent <- r.Header.Get("Authorization"):
@@ -217,8 +204,6 @@ func TestHeadersLowercaseAuthorizationIsReplacedBySignIn(t *testing.T) {
 				requests = append(requests, values)
 				mu.Unlock()
 
-				// Let authentication complete independently of
-				// the order of duplicate Authorization fields.
 				for _, value := range values {
 					if value != configured {
 						r.Header.Set("Authorization", value)

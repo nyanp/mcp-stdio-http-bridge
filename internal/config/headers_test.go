@@ -122,8 +122,6 @@ func TestLoadHeaders(t *testing.T) {
 	}
 }
 
-// TestLoadHeadersErrorsKeepValuesSecret guards the rule that a header value
-// is a credential, in the one place that formats one.
 func TestLoadHeadersErrorsKeepValuesSecret(t *testing.T) {
 	t.Setenv("MCP_BRIDGE_TEST_TOKEN", "topsecret\n")
 	for name, body := range map[string]string{

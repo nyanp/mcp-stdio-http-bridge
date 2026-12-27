@@ -56,10 +56,7 @@ type Server struct {
 
 	// Unauthorized gets the method of each request Protect answers with 401.
 	Unauthorized chan string
-	// Requests gets the headers of each request to the authorization server
-	// and to the protected resource metadata. Neither is the MCP server, so a
-	// test checks here what the bridge sent somewhere it should not.
-	Requests chan http.Header
+	Requests     chan http.Header
 
 	mu               sync.Mutex
 	meta             map[string]any

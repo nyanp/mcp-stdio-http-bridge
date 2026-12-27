@@ -142,8 +142,6 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	if err != nil {
 		return err
 	}
-	// The names only: a header value is a credential, and the log travels
-	// further than the config file.
 	if names := slices.Sorted(maps.Keys(cfg.Headers())); len(names) > 0 {
 		log.Debug("sending configured headers to the MCP server", "names", names)
 	}

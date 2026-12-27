@@ -43,9 +43,7 @@ type Header struct {
 	Method          string
 	SessionID       string
 	ProtocolVersion string
-	// All is every header of the request. String leaves it out: a test that
-	// sends credentials keeps them out of its failure messages.
-	All http.Header
+	All             http.Header
 }
 
 // TLSServer is an HTTPS server whose certificate comes from the test CA.

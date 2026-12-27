@@ -134,8 +134,8 @@ func (c Config) RootCAs() *x509.CertPool { return c.rootCAs }
 // or "" when the config has none.
 func (c Config) ClientMetadataURL() string { return c.clientMetadataURL }
 
-// Headers returns the extra headers to send to the MCP server, keyed by the
-// name as the config spelled it, or nil when the config has none.
+// Headers returns the extra headers to send to the MCP server, keyed by
+// canonical name, or nil when the config has none.
 func (c Config) Headers() map[string]string { return c.headers }
 
 // Transport returns the configured transport, TransportAuto by default.
