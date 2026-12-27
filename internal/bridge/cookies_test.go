@@ -14,8 +14,6 @@ import (
 
 const cookieServer = "https://mcp.example.test/mcp"
 
-// cookieRecorder answers every request with the cookies the test told it to
-// set, and keeps the Cookie header of the request it last saw.
 type cookieRecorder struct {
 	set  []string
 	last string
@@ -41,8 +39,6 @@ func cookieClient(t *testing.T, log *slog.Logger) (*http.Client, *cookieRecorder
 	return WithCookies(&http.Client{Transport: rec}, u, log), rec
 }
 
-// exchange sends a GET to rawURL, has the server answer with setCookies, and
-// returns the Cookie header the request carried.
 func exchange(t *testing.T, c *http.Client, rec *cookieRecorder, rawURL string, setCookies ...string) string {
 	t.Helper()
 	rec.set = setCookies

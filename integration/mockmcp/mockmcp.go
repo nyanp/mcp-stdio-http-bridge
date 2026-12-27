@@ -349,8 +349,6 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// cookieOK plants the required cookie on the first response and reports
-// whether r, if it came after that one, carried the cookie back.
 func (s *Server) cookieOK(w http.ResponseWriter, r *http.Request) bool {
 	s.mu.Lock()
 	c, planted := s.cookie, s.planted

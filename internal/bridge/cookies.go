@@ -12,12 +12,9 @@ import (
 )
 
 // WithCookies returns a client that keeps the cookies server sets and sends
-// them back to that origin alone, so a load balancer that pins an MCP session
-// to one node keeps routing there. Both transports share one store through
-// one client, so a cookie set while Streamable HTTP was still being tried
-// reaches the legacy SSE stream that follows. A Cookie header the caller
-// already set wins. The cookies live in memory for as long as the bridge runs
-// and never reach disk.
+// them back to that origin alone. A Cookie header the caller already set
+// wins. The cookies live in memory for as long as the bridge runs and never
+// reach disk.
 func WithCookies(base *http.Client, server *url.URL, log *slog.Logger) *http.Client {
 	rt := base.Transport
 	if rt == nil {
@@ -27,7 +24,6 @@ func WithCookies(base *http.Client, server *url.URL, log *slog.Logger) *http.Cli
 		log = slog.New(slog.DiscardHandler)
 	}
 	c := *base
-	// A jar would keep cookies outside the origin check.
 	c.Jar = nil
 	c.Transport = &cookieTransport{base: rt, store: newCookieStore(origin(server), log)}
 	return &c
@@ -51,9 +47,6 @@ func (t *cookieTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	resp, err := t.base.RoundTrip(req)
 	if err == nil {
-		// Every status counts: a balancer plants its cookie on whatever it
-		// answers first, which in auto mode is the status that refuses
-		// Streamable HTTP.
 		t.store.capture(path, resp.Cookies())
 	}
 	return resp, err
@@ -65,13 +58,6 @@ func (t *cookieTransport) CloseIdleConnections() {
 	}
 }
 
-// cookieStore holds the cookies of one origin. It is not a browser cookie
-// store: a cookie goes back only to the exact origin that set it, so Domain
-// is ignored and nothing a server plants can travel to an authorization
-// server, a metadata host, or a proxy that a Domain attribute happens to
-// cover. Secure needs no handling for the same reason, because an MCP server
-// URL is always https, and HttpOnly means nothing outside a browser. Path
-// and expiry are honored, because servers rely on both.
 type cookieStore struct {
 	origin string
 	log    *slog.Logger
@@ -81,16 +67,11 @@ type cookieStore struct {
 	stored map[cookieKey]storedCookie
 }
 
-// cookieKey identifies a cookie by name and path, as RFC 6265 5.3 does.
-// Keying by name alone would lose one of two cookies a server set at
-// different scopes, or send one where it was never set.
 type cookieKey struct{ name, path string }
 
 type storedCookie struct {
-	value  string
-	quoted bool
-	// expires is zero for a session cookie, which lasts as long as the
-	// bridge runs.
+	value   string
+	quoted  bool
 	expires time.Time
 }
 
@@ -98,8 +79,6 @@ func newCookieStore(origin string, log *slog.Logger) *cookieStore {
 	return &cookieStore{origin: origin, log: log, now: time.Now, stored: map[cookieKey]storedCookie{}}
 }
 
-// capture stores what a response to path set. A cookie whose expiry has
-// already passed is deleted instead, which is how a server removes one.
 func (s *cookieStore) capture(path string, cookies []*http.Cookie) {
 	if len(cookies) == 0 {
 		return
@@ -123,8 +102,6 @@ func (s *cookieStore) capture(path string, cookies []*http.Cookie) {
 		names = append(names, c.Name)
 	}
 	if len(names) > 0 {
-		// Names only. A stickiness cookie is a routing hint, but a session
-		// cookie is a credential.
 		s.log.Debug("stored cookies set by the remote server", "names", names)
 	}
 }
@@ -179,7 +156,7 @@ func expiry(c *http.Cookie, now time.Time) (expires time.Time, gone bool) {
 const maxCookieAge = 400 * 24 * 60 * 60
 
 // requestPath is the escaped path RFC 6265 matches against, so %2F is not a
-// separator. A URL with no path matches as "/".
+// separator.
 func requestPath(u *url.URL) string {
 	p := u.EscapedPath()
 	if !strings.HasPrefix(p, "/") {
