@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nyanp/mcp-stdio-http-bridge/integration/mockmcp"
@@ -190,5 +191,116 @@ func TestOAuthBearerReplacesConfiguredAuthorization(t *testing.T) {
 	}
 	if logs := h.logText(); strings.Contains(logs, configured) {
 		t.Error("the log quotes the configured Authorization header")
+	}
+}
+
+func TestHeadersLowercaseAuthorizationIsReplacedBySignIn(t *testing.T) {
+	const configured = "Bearer configured-and-refused"
+
+	e := newAuthEnv(t, map[string]any{
+		"headers": map[string]any{
+			"authorization": configured,
+		},
+	})
+
+	var mu sync.Mutex
+	var requests [][]string
+
+	e.mcp.Wrap(func(next http.Handler) http.Handler {
+		protected := e.as.Protect(next)
+
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/mcp" {
+				values := slices.Clone(r.Header.Values("Authorization"))
+
+				mu.Lock()
+				requests = append(requests, values)
+				mu.Unlock()
+
+				// Let authentication complete independently of
+				// the order of duplicate Authorization fields.
+				for _, value := range values {
+					if value != configured {
+						r.Header.Set("Authorization", value)
+						break
+					}
+				}
+			}
+			protected.ServeHTTP(w, r)
+		})
+	})
+
+	h := e.start()
+	e.ready(h)
+	h.callOK(1, "ping")
+	h.stop()
+	e.wantBrowsers(1)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(requests) < 2 {
+		t.Fatalf("observed %d MCP requests, want at least 2", len(requests))
+	}
+	if !slices.Equal(requests[0], []string{configured}) {
+		t.Fatal("initial request did not carry the configured Authorization")
+	}
+
+	signedIn := false
+	for i, values := range requests {
+		for _, value := range values {
+			if value != configured {
+				signedIn = true
+			}
+		}
+
+		if signedIn && slices.Contains(values, configured) {
+			t.Fatalf(
+				"MCP request %d retained configured Authorization after OAuth sign-in; got %d Authorization values, want 1",
+				i, len(values),
+			)
+		}
+	}
+
+	if !signedIn {
+		t.Fatal("no OAuth bearer was observed")
+	}
+}
+
+func TestHeadersLowercaseUserAgentReplacesTheDefault(t *testing.T) {
+	const configured = "BridgeConformanceTest/1.0"
+
+	srv := mockmcp.New(t)
+	m := mode{
+		name:   "inprocess",
+		caFile: true,
+		start:  startInProcess,
+	}
+
+	h := startBridgeWith(t, m, srv.URL, map[string]any{
+		"transport": "streamable-http",
+		"headers": map[string]any{
+			"user-agent": configured,
+		},
+	})
+
+	h.initialize("2025-06-18")
+	within(t, "standalone GET stream", srv.Streams)
+	h.callOK(1, "ping")
+	h.stop()
+
+	requests := srv.Headers()
+	if len(requests) == 0 {
+		t.Fatal("no MCP requests observed")
+	}
+
+	for i, hd := range requests {
+		got := hd.All.Values("User-Agent")
+		if !slices.Equal(got, []string{configured}) {
+			t.Errorf(
+				"%s request %d: User-Agent = %q, want exactly [%q]",
+				hd.Method, i, got, configured,
+			)
+		}
 	}
 }

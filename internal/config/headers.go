@@ -24,13 +24,12 @@ var envRef = regexp.MustCompile(`\$\{([^}]*)\}`)
 var refusedHeaders = []string{
 	"Accept", "Accept-Encoding", "Connection", "Content-Length", "Content-Type",
 	"Host", "Keep-Alive", "Last-Event-Id", "Mcp-Protocol-Version", "Mcp-Session-Id",
-	"Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection",
 	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
 }
 
 // parseHeaders validates the headers object and expands ${NAME} in each value
-// from the environment. Names keep the spelling the config used, for a server
-// that matches a header name case-sensitively. Its errors never quote a
+// from the environment. Names come back canonical, because net/http matches
+// Authorization and User-Agent only in that spelling. Its errors never quote a
 // value, because a header value is a credential more often than not; the
 // names are safe, and the log repeats them at debug level.
 func parseHeaders(raw json.RawMessage) (map[string]string, error) {
@@ -53,7 +52,7 @@ func parseHeaders(raw json.RawMessage) (map[string]string, error) {
 			return nil, fmt.Errorf("%q and %q are the same header", first, name)
 		}
 		byCanonical[canonical] = name
-		if slices.Contains(refusedHeaders, canonical) {
+		if slices.Contains(refusedHeaders, canonical) || strings.HasPrefix(canonical, "Proxy-") {
 			return nil, fmt.Errorf("%q is set by the bridge and cannot be configured", name)
 		}
 		var text *string
@@ -67,7 +66,7 @@ func parseHeaders(raw json.RawMessage) (map[string]string, error) {
 		if err := validHeaderValue(value); err != nil {
 			return nil, fmt.Errorf("%q: %w", name, err)
 		}
-		headers[name] = value
+		headers[canonical] = value
 	}
 	return headers, nil
 }

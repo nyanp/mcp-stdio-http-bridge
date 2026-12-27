@@ -35,15 +35,12 @@ func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// them, so a legacy session stays pinned to the node that holds its
 		// event stream. It goes first, because net/http reads the first
 		// cookie of a name.
-		if http.CanonicalHeaderKey(name) == "Cookie" {
+		if name == "Cookie" {
 			if held := r.Header.Get("Cookie"); held != "" {
 				value += "; " + held
 			}
 		}
-		// Not Set, which would canonicalize the name: a server that matches a
-		// header name case-sensitively has to see the spelling the config used.
-		r.Header.Del(name)
-		r.Header[name] = []string{value}
+		r.Header.Set(name, value)
 	}
 	return t.base.RoundTrip(r)
 }

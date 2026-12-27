@@ -33,9 +33,9 @@ func TestLoadHeaders(t *testing.T) {
 			`{"headers":{"X-Tenant":"acme"}}`,
 			map[string]string{"X-Tenant": "acme"},
 		},
-		"spelling is kept": {
-			`{"headers":{"x-tenant-ID":"acme","X-Other":"1"}}`,
-			map[string]string{"x-tenant-ID": "acme", "X-Other": "1"},
+		"names are canonical": {
+			`{"headers":{"x-tenant-ID":"acme","authorization":"Bearer static"}}`,
+			map[string]string{"X-Tenant-Id": "acme", "Authorization": "Bearer static"},
 		},
 		"authorization and cookie are allowed": {
 			`{"headers":{"Authorization":"Bearer static","Cookie":"tenant=acme"}}`,
@@ -99,6 +99,7 @@ func TestLoadHeaders(t *testing.T) {
 		"proxy-authorization":     `{"headers":{"Proxy-Authorization":"Basic x"}}`,
 		"proxy-authenticate":      `{"headers":{"Proxy-Authenticate":"Basic"}}`,
 		"proxy-connection":        `{"headers":{"Proxy-Connection":"close"}}`,
+		"any proxy- header":       `{"headers":{"pRoXy-Status":"x"}}`,
 		"accept":                  `{"headers":{"Accept":"application/json"}}`,
 		"accept-encoding":         `{"headers":{"Accept-Encoding":"br"}}`,
 		"session id":              `{"headers":{"Mcp-Session-Id":"s1"}}`,
