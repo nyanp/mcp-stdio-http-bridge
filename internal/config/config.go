@@ -116,6 +116,7 @@ type Config struct {
 	clientMetadataURL     string
 	transport             Transport
 	insecureSkipTLSVerify bool
+	headers               map[string]string
 }
 
 // ServerURL returns the validated server URL.
@@ -132,6 +133,10 @@ func (c Config) RootCAs() *x509.CertPool { return c.rootCAs }
 // ClientMetadataURL returns the validated client ID metadata document URL,
 // or "" when the config has none.
 func (c Config) ClientMetadataURL() string { return c.clientMetadataURL }
+
+// Headers returns the extra headers to send to the MCP server, keyed by
+// canonical name, or nil when the config has none.
+func (c Config) Headers() map[string]string { return c.headers }
 
 // Transport returns the configured transport, TransportAuto by default.
 func (c Config) Transport() Transport { return c.transport }
@@ -180,6 +185,10 @@ func Load(path string) (Config, error) {
 				return Config{}, fmt.Errorf("%s: client_metadata_url: %w", path, err)
 			}
 			cfg.clientMetadataURL = u.String()
+		case "headers":
+			if cfg.headers, err = parseHeaders(raw); err != nil {
+				return Config{}, fmt.Errorf("%s: headers: %w", path, err)
+			}
 		case "insecure_skip_tls_verify":
 			var value *bool
 			if err := json.Unmarshal(raw, &value); err != nil || value == nil {

@@ -39,10 +39,10 @@ func (t *cookieTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return t.base.RoundTrip(req)
 	}
 	path := requestPath(req.URL)
-	if _, set := req.Header["Cookie"]; !set {
-		if header := t.store.header(path); header != "" {
+	if caller := req.Header["Cookie"]; len(caller) == 0 || caller[0] != "" {
+		if stored := t.store.header(path, req.Cookies()); stored != "" {
 			req = req.Clone(req.Context())
-			req.Header.Set("Cookie", header)
+			req.Header.Set("Cookie", strings.Join(append(slices.Clone(caller), stored), "; "))
 		}
 	}
 	resp, err := t.base.RoundTrip(req)
@@ -109,7 +109,7 @@ func (s *cookieStore) capture(path string, cookies []*http.Cookie) {
 // header returns the Cookie header value for a request to path, longest
 // cookie path first as RFC 6265 5.4 asks, so a server that reads the first
 // cookie of a name sees the one scoped most narrowly to the request.
-func (s *cookieStore) header(path string) string {
+func (s *cookieStore) header(path string, sent []*http.Cookie) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -118,7 +118,7 @@ func (s *cookieStore) header(path string) string {
 		switch {
 		case !c.expires.IsZero() && !c.expires.After(now):
 			delete(s.stored, k)
-		case pathMatches(path, k.path):
+		case pathMatches(path, k.path) && !slices.ContainsFunc(sent, func(c *http.Cookie) bool { return c.Name == k.name }):
 			keys = append(keys, k)
 		}
 	}

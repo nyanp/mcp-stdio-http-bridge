@@ -95,21 +95,22 @@ func TestCookiesGoBackToTheOriginThatSetThem(t *testing.T) {
 	}
 }
 
-func TestCookieHeaderFromTheCallerWins(t *testing.T) {
+func TestCookiesJoinTheCallersCookieHeader(t *testing.T) {
 	client, rec := cookieClient(t, nil)
 	exchange(t, client, rec, cookieServer, "lb=node-1")
+	exchange(t, client, rec, cookieServer, "sid=abc")
 	req, err := http.NewRequest(http.MethodGet, cookieServer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Cookie", "lb=chosen")
+	req.Header.Set("Cookie", "lb=chosen; tenant=acme")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if rec.last != "lb=chosen" {
-		t.Errorf("Cookie header = %q, want the caller's", rec.last)
+	if want := "lb=chosen; tenant=acme; sid=abc"; rec.last != want {
+		t.Errorf("Cookie header = %q, want %q", rec.last, want)
 	}
 }
 

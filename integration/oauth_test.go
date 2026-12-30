@@ -39,12 +39,12 @@ type authEnv struct {
 	browser *browser
 }
 
-func newAuthEnv(t *testing.T, config map[string]string) *authEnv {
+func newAuthEnv(t *testing.T, config map[string]any) *authEnv {
 	t.Helper()
 	return newAuthEnvFor(t, mockmcp.New(t), config)
 }
 
-func newAuthEnvFor(t *testing.T, srv *mockmcp.Server, config map[string]string) *authEnv {
+func newAuthEnvFor(t *testing.T, srv *mockmcp.Server, config map[string]any) *authEnv {
 	t.Helper()
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(mockmcp.CAPEM())
@@ -53,14 +53,14 @@ func newAuthEnvFor(t *testing.T, srv *mockmcp.Server, config map[string]string) 
 
 // newAuthEnvWith is newAuthEnvFor with an authorization server the caller
 // built, and the TLS config of the browser standing in for the user's.
-func newAuthEnvWith(t *testing.T, srv *mockmcp.Server, as *mockoauth.Server, browserTLS *tls.Config, config map[string]string) *authEnv {
+func newAuthEnvWith(t *testing.T, srv *mockmcp.Server, as *mockoauth.Server, browserTLS *tls.Config, config map[string]any) *authEnv {
 	t.Helper()
 	srv.Wrap(as.Protect)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), mockmcp.CAPEM(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fields := map[string]string{"server_url": srv.URL, "ca_file": "ca.pem"}
+	fields := map[string]any{"server_url": srv.URL, "ca_file": "ca.pem"}
 	for k, v := range config {
 		fields[k] = v
 	}
@@ -433,7 +433,7 @@ func TestOAuthStepUpOnInsufficientScope(t *testing.T) {
 func TestOAuthStepUpRightAfterFirstSignIn(t *testing.T) {
 	for _, tr := range []transport{streamableViaAuto, legacySSE} {
 		t.Run(tr.name, func(t *testing.T) {
-			e := newAuthEnvFor(t, tr.newServer(t), map[string]string{"transport": cmp.Or(tr.config, "auto")})
+			e := newAuthEnvFor(t, tr.newServer(t), map[string]any{"transport": cmp.Or(tr.config, "auto")})
 			e.as.RequireScope("mcp:admin")
 			h := e.start()
 			h.initialize("2025-06-18")
@@ -491,7 +491,7 @@ func TestOAuthClientIDMetadataDocument(t *testing.T) {
 	const doc = "https://example.com/mcp-bridge/client.json"
 	for _, supported := range []bool{true, false} {
 		t.Run(fmt.Sprintf("supported=%v", supported), func(t *testing.T) {
-			e := newAuthEnv(t, map[string]string{"client_metadata_url": doc})
+			e := newAuthEnv(t, map[string]any{"client_metadata_url": doc})
 			e.as.EditMetadata(func(m map[string]any) { m["client_id_metadata_document_supported"] = supported })
 			h := e.start()
 			h.initialize("2025-06-18")

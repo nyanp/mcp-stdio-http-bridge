@@ -56,6 +56,7 @@ type Server struct {
 
 	// Unauthorized gets the method of each request Protect answers with 401.
 	Unauthorized chan string
+	Requests     chan http.Header
 
 	mu               sync.Mutex
 	meta             map[string]any
@@ -97,6 +98,7 @@ func NewWithTLS(t testing.TB, resource string, tlsOpts mockmcp.TLSOptions) *Serv
 	s := &Server{
 		Resource:     resource,
 		Unauthorized: make(chan string, 64),
+		Requests:     make(chan http.Header, 64),
 		lifetime:     time.Hour,
 		clients:      map[string]*client{},
 		codes:        map[string]*grant{},
@@ -108,7 +110,10 @@ func NewWithTLS(t testing.TB, resource string, tlsOpts mockmcp.TLSOptions) *Serv
 	mux.HandleFunc("POST /oauth/register", s.serveRegister)
 	mux.HandleFunc("GET /oauth/authorize", s.serveAuthorize)
 	mux.HandleFunc("POST /oauth/token", s.serveToken)
-	s.TLSServer = mockmcp.StartTLS(t, s.refuseCookies(mux), tlsOpts)
+	s.TLSServer = mockmcp.StartTLS(t, s.refuseCookies(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.record(r)
+		mux.ServeHTTP(w, r)
+	})), tlsOpts)
 	s.Issuer = s.Origin + "/oauth"
 	s.ResetMetadata()
 	t.Cleanup(func() {
@@ -241,6 +246,7 @@ func (s *Server) refuseCookies(next http.Handler) http.Handler {
 func (s *Server) Protect(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/.well-known/oauth-protected-resource") {
+			s.record(r)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"resource":              s.Resource,
 				"authorization_servers": []string{s.Issuer},
@@ -262,6 +268,13 @@ func (s *Server) Protect(next http.Handler) http.Handler {
 			}
 		}
 	})
+}
+
+func (s *Server) record(r *http.Request) {
+	select {
+	case s.Requests <- r.Header.Clone():
+	default:
+	}
 }
 
 func (s *Server) check(r *http.Request) (int, string) {

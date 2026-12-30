@@ -356,7 +356,7 @@ func TestAutoKeepsStreamableHTTP(t *testing.T) {
 // TestOAuthLegacySSE signs in when the event stream gets 401, then refreshes
 // when a message POST gets 401, so the token reaches both kinds of request.
 func TestOAuthLegacySSE(t *testing.T) {
-	e := newAuthEnvFor(t, mockmcp.NewLegacy(t), map[string]string{"transport": "sse"})
+	e := newAuthEnvFor(t, mockmcp.NewLegacy(t), map[string]any{"transport": "sse"})
 	e.mcp.Handle("tools/call", func(ex *mockmcp.Exchange) { ex.Reply(map[string]any{"content": []any{}}) })
 	h := e.start()
 	h.initialize("2025-06-18")
@@ -382,7 +382,7 @@ func TestLegacyEndpointQueryStaysOutOfErrors(t *testing.T) {
 	const secret = "endpoint-query-secret"
 	srv := mockmcp.NewLegacy(t)
 	srv.SetEndpoint(mockmcp.LegacyEndpoint + "&token=" + secret)
-	e := newAuthEnvFor(t, srv, map[string]string{"transport": "auto"})
+	e := newAuthEnvFor(t, srv, map[string]any{"transport": "auto"})
 	h := e.start()
 	e.ready(h)
 	e.as.RevokeAll()
