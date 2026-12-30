@@ -140,7 +140,7 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	if err != nil {
 		return err
 	}
-	authed := oauth.NewClient(client, session)
+	authed := oauth.NewClient(bridge.WithCookies(client, cfg.ServerURL(), log), session)
 	var remote mcp.Connection
 	switch cfg.Transport() {
 	case config.TransportStreamableHTTP:

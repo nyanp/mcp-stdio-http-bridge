@@ -63,6 +63,8 @@ The bridge uses `HTTPS_PROXY` and `NO_PROXY` if `HTTPS_PROXY` is set, and otherw
 - `streamable-http` uses only Streamable HTTP.
 - `sse` uses only the HTTP+SSE transport. The bridge posts messages only to an `https` URL on the same host and port as `server_url`. If the SSE stream ends, the bridge fails open requests and exits with 1.
 
+On either transport the bridge keeps the cookies the MCP server sets in memory, never on disk, and sends them back to that server's scheme, host, and port alone, so a load balancer that pins the session by cookie keeps routing to the same node.
+
 ## License
 
 MIT

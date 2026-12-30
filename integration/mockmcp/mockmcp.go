@@ -34,9 +34,9 @@ const SessionID = "session-1"
 // LegacyEndpoint is the endpoint event a legacy server sends by default.
 const LegacyEndpoint = "/mcp/messages?sessionId=" + SessionID
 
-// LegacyCookie is the cookie a legacy server sets on its event stream and
-// requires on every POST, as a load balancer that pins sessions does.
-const LegacyCookie = "lb=node-1"
+// StickyCookie is the cookie a legacy server plants and requires, as a load
+// balancer that pins sessions does. See RequireCookie.
+func StickyCookie() *http.Cookie { return &http.Cookie{Name: "lb", Value: "node-1", Path: "/"} }
 
 // Header is the MCP state of one HTTP request the server received.
 type Header struct {
@@ -163,6 +163,8 @@ type Server struct {
 	endpoint   string
 	postStatus int
 	session    *Stream
+	cookie     *http.Cookie
+	planted    bool
 }
 
 type Handler func(*Exchange)
@@ -183,10 +185,12 @@ func NewWithTLS(t testing.TB, opts TLSOptions) *Server {
 // protocol 2024-11-05 at the same URL. A GET opens the event stream, which
 // first sends LegacyEndpoint, and replies to POSTs arrive on that stream.
 // A POST to the URL itself gets 405. The default initialize handler answers
-// protocol version 2024-11-05 whatever the client asks for.
+// protocol version 2024-11-05 whatever the client asks for. The server
+// requires StickyCookie, as a load balancer in front of it would.
 func NewLegacy(t testing.TB) *Server {
 	s := start(t, true, TLSOptions{})
 	s.Handle("initialize", func(e *Exchange) { e.Reply(InitializeResult("2024-11-05")) })
+	s.RequireCookie(StickyCookie())
 	return s
 }
 
@@ -277,6 +281,15 @@ func (s *Server) SetEndpoint(data string) {
 	s.endpoint = data
 }
 
+// RequireCookie makes the server set c on the first response it sends and
+// answer 400 to every request after that which does not carry it, as a load
+// balancer that pins a session to one node does.
+func (s *Server) RequireCookie(c *http.Cookie) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cookie = c
+}
+
 // SetPOSTStatus makes a legacy server answer a POST to its URL with status.
 func (s *Server) SetPOSTStatus(status int) {
 	s.mu.Lock()
@@ -306,6 +319,9 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	legacy := s.legacy
 	s.mu.Unlock()
 
+	if !s.cookieOK(w, r) {
+		return
+	}
 	if legacy {
 		s.serveLegacy(w, r, getStatus)
 		return
@@ -331,6 +347,27 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func (s *Server) cookieOK(w http.ResponseWriter, r *http.Request) bool {
+	s.mu.Lock()
+	c, planted := s.cookie, s.planted
+	if c != nil {
+		s.planted = true
+	}
+	s.mu.Unlock()
+	switch {
+	case c == nil:
+		return true
+	case !planted:
+		http.SetCookie(w, c)
+		return true
+	}
+	if got, err := r.Cookie(c.Name); err != nil || got.Value != c.Value {
+		http.Error(w, "no session cookie", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 func (s *Server) servePOST(w http.ResponseWriter, r *http.Request) {
@@ -374,7 +411,6 @@ func (s *Server) serveLegacy(w http.ResponseWriter, r *http.Request, getStatus i
 			http.Error(w, http.StatusText(getStatus), getStatus)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "lb", Value: "node-1"})
 		st := openStream(w, r)
 		s.mu.Lock()
 		s.session = st
@@ -387,10 +423,6 @@ func (s *Server) serveLegacy(w http.ResponseWriter, r *http.Request, getStatus i
 	case r.Method == http.MethodPost && r.URL.Path == "/mcp":
 		http.Error(w, http.StatusText(postStatus), postStatus)
 	case r.Method == http.MethodPost && r.URL.Path == "/mcp/messages":
-		if c, err := r.Cookie("lb"); err != nil || c.String() != LegacyCookie {
-			http.Error(w, "no session cookie", http.StatusBadRequest)
-			return
-		}
 		if expired || session == nil || r.URL.Query().Get("sessionId") != SessionID {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
