@@ -88,7 +88,7 @@ func TestConfiguredCookieJoinsTheSessionCookie(t *testing.T) {
 			}
 			if hd.Method == http.MethodPost {
 				posted = true
-				if !strings.Contains(cookies[0], mockmcp.LegacyCookie) {
+				if sticky := mockmcp.StickyCookie(); !strings.Contains(cookies[0], sticky.Name+"="+sticky.Value) {
 					t.Errorf("POST lost the session cookie: %d cookies", len(cookies))
 				}
 			}

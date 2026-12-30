@@ -150,7 +150,7 @@ func (c Config) InsecureSkipTLSVerify() bool { return c.insecureSkipTLSVerify }
 // "server_url". Unknown keys, trailing data, and invalid server URLs are
 // errors. A relative ca_file is relative to the config file's directory.
 func Load(path string) (Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := readTextFile(path)
 	if err != nil {
 		return Config{}, err
 	}
@@ -227,6 +227,21 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
+// readTextFile reads a user-edited file and drops one leading UTF-8 byte
+// order mark, which PowerShell 5 and some editors write. A UTF-16 file, from
+// PowerShell 5's `>` or Out-File without -Encoding, cannot be salvaged that
+// way, so its error names the encoding instead of the parse that failed.
+func readTextFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if bytes.HasPrefix(data, []byte{0xFF, 0xFE}) || bytes.HasPrefix(data, []byte{0xFE, 0xFF}) {
+		return nil, fmt.Errorf("%s: file is UTF-16; save it as UTF-8", path)
+	}
+	return bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}), nil
+}
+
 // decodeObject walks tokens because encoding/json silently keeps the last of
 // repeated keys.
 func decodeObject(data []byte) (map[string]json.RawMessage, error) {
@@ -262,7 +277,7 @@ func decodeObject(data []byte) (map[string]json.RawMessage, error) {
 var pemBegin = []byte("-----BEGIN ")
 
 func loadRootCAs(path string) (*x509.CertPool, error) {
-	data, err := os.ReadFile(path)
+	data, err := readTextFile(path)
 	if err != nil {
 		return nil, err
 	}

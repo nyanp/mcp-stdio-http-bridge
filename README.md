@@ -39,7 +39,7 @@ The integration tests drive the bridge over stdio in two ways: the built binary 
 
 ## Config
 
-Without `--config`, the bridge reads `mcp-bridge-config.json` from the executable's directory, or else from the user's home directory. The first file that exists must be valid.
+Without `--config`, the bridge reads `mcp-bridge-config.json` from the executable's directory, or else from the user's home directory. The first file that exists must be valid. It and the `ca_file` below must be UTF-8, with or without a byte order mark.
 
 ```json
 {"server_url": "https://customer.example.com/mcp", "ca_file": "corporate-ca.pem", "transport": "auto"}
@@ -72,6 +72,8 @@ These headers go to the MCP server alone, never to an authorization server, to m
 - `auto` (default) sends `initialize` as Streamable HTTP. If the server answers with a 4xx status other than 401 or 403, the bridge opens an SSE stream at the same URL instead. The log names the transport it chose.
 - `streamable-http` uses only Streamable HTTP.
 - `sse` uses only the HTTP+SSE transport. The bridge posts messages only to an `https` URL on the same host and port as `server_url`. If the SSE stream ends, the bridge fails open requests and exits with 1.
+
+On either transport the bridge keeps the cookies the MCP server sets in memory, never on disk, and sends them back to that server's scheme, host, and port alone, so a load balancer that pins the session by cookie keeps routing to the same node.
 
 ## License
 

@@ -8,8 +8,8 @@ require (
 	github.com/google/jsonschema-go v0.4.4
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	go.uber.org/goleak v1.3.0
-	golang.org/x/oauth2 v0.35.0
-	golang.org/x/sys v0.44.0
+	golang.org/x/oauth2 v0.38.0
+	golang.org/x/sys v0.51.0
 )
 
 require (

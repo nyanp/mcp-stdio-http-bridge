@@ -25,11 +25,6 @@ type headerTransport struct {
 func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	for name, value := range t.headers {
-		if name == "Cookie" {
-			if held := r.Header.Get("Cookie"); held != "" {
-				value += "; " + held
-			}
-		}
 		r.Header.Set(name, value)
 	}
 	return t.base.RoundTrip(r)

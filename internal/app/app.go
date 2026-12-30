@@ -145,7 +145,7 @@ func serve(ctx context.Context, configPath string, authTimeout time.Duration, st
 	if names := slices.Sorted(maps.Keys(cfg.Headers())); len(names) > 0 {
 		log.Debug("sending configured headers to the MCP server", "names", names)
 	}
-	authed := bridge.WithHeaders(oauth.NewClient(client, session), cfg.Headers())
+	authed := bridge.WithHeaders(oauth.NewClient(bridge.WithCookies(client, cfg.ServerURL(), log), session), cfg.Headers())
 	var remote mcp.Connection
 	switch cfg.Transport() {
 	case config.TransportStreamableHTTP:

@@ -110,10 +110,10 @@ func NewWithTLS(t testing.TB, resource string, tlsOpts mockmcp.TLSOptions) *Serv
 	mux.HandleFunc("POST /oauth/register", s.serveRegister)
 	mux.HandleFunc("GET /oauth/authorize", s.serveAuthorize)
 	mux.HandleFunc("POST /oauth/token", s.serveToken)
-	s.TLSServer = mockmcp.StartTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.TLSServer = mockmcp.StartTLS(t, s.refuseCookies(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
 		mux.ServeHTTP(w, r)
-	}), tlsOpts)
+	})), tlsOpts)
 	s.Issuer = s.Origin + "/oauth"
 	s.ResetMetadata()
 	t.Cleanup(func() {
@@ -228,6 +228,17 @@ func (s *Server) Secrets() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.secrets)
+}
+
+func (s *Server) refuseCookies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" {
+			s.mu.Lock()
+			s.problem("%s %s carried a Cookie header", r.Method, r.URL.Path)
+			s.mu.Unlock()
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Protect serves the protected resource metadata and lets through only
